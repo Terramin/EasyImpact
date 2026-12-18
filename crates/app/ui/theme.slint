@@ -1,31 +1,167 @@
-// Тёмная палитра Genshin Interactive Map (официальные тёмные токены Hoyolab).
-export global Theme {
-    // Тёмные поверхности
-    out property <color> bg: #22262f;
-    out property <color> bg-elevated: #2c323d;
-    out property <color> panel: #3b4252;
-    out property <color> panel-hover: #4a5366;
-    out property <color> border: #4a5366;
-    out property <color> border-soft: #363c48;
+// Модель палитр приложения: все цвета интерфейса берутся из текущего пресета.
+// Индекс палитры хранится в настройках профиля и переключается на лету.
 
-    // Золото
-    out property <color> gold: #d3bc8e;
-    out property <color> gold-dim: #b89f72;
-    out property <color> gold-soft: #d3bc8e26;
-    out property <color> gold-faint: #d3bc8e12;
+export struct Palette {
+    name-ru: string,
+    name-en: string,
+    bg: color,
+    bg-elevated: color,
+    panel: color,
+    panel-hover: color,
+    border: color,
+    border-soft: color,
+    gold: color,
+    gold-dim: color,
+    gold-soft: color,
+    gold-faint: color,
+    text: color,
+    text-dim: color,
+    text-faint: color,
+    success: color,
+    danger: color,
+    map-bg: color,
+    ink: color,
+    ink-text: color,
+    on-accent: color,
+}
+
+export global Theme {
+    // 0 = тёмная Genshin, 1 = светлая кремовая, 2 = Инадзума, 3 = Сумеру.
+    in-out property <int> palette-index: 0;
+
+    out property <[Palette]> palettes: [
+        {
+            name-ru: "Genshin",
+            name-en: "Genshin",
+            bg: #22262f,
+            bg-elevated: #2c323d,
+            panel: #3b4252,
+            panel-hover: #4a5366,
+            border: #4a5366,
+            border-soft: #363c48,
+            gold: #d3bc8e,
+            gold-dim: #b89f72,
+            gold-soft: #d3bc8e26,
+            gold-faint: #d3bc8e12,
+            text: #ece5d8,
+            text-dim: #cbbda7,
+            text-faint: #8b93a1,
+            success: #7bc86c,
+            danger: #e06c5f,
+            map-bg: #101018,
+            ink: #171a21,
+            ink-text: #d3bc8e,
+            on-accent: #2c323d,
+        },
+        {
+            name-ru: "Кремовая",
+            name-en: "Cream",
+            bg: #f3ead9,
+            bg-elevated: #fbf4e6,
+            panel: #ece0ca,
+            panel-hover: #e3d3b6,
+            border: #d5c2a0,
+            border-soft: #e6d9c2,
+            gold: #8a5f22,
+            gold-dim: #6f4c18,
+            gold-soft: #8a5f2226,
+            gold-faint: #8a5f2212,
+            text: #33281c,
+            text-dim: #5f503d,
+            text-faint: #8c7c64,
+            success: #3f7a2e,
+            danger: #a83b30,
+            map-bg: #e4d8c2,
+            ink: #2f2519,
+            ink-text: #f3ead9,
+            on-accent: #fff8ec,
+        },
+        {
+            name-ru: "Инадзума",
+            name-en: "Inazuma",
+            bg: #0f1724,
+            bg-elevated: #162133,
+            panel: #1d2c42,
+            panel-hover: #273a55,
+            border: #2d4260,
+            border-soft: #21334b,
+            gold: #a9c8f0,
+            gold-dim: #7fa6d4,
+            gold-soft: #a9c8f026,
+            gold-faint: #a9c8f012,
+            text: #e6eef9,
+            text-dim: #b7c6da,
+            text-faint: #7f91a8,
+            success: #6fce8f,
+            danger: #e07a6f,
+            map-bg: #070c15,
+            ink: #0a1220,
+            ink-text: #a9c8f0,
+            on-accent: #0d1726,
+        },
+        {
+            name-ru: "Сумеру",
+            name-en: "Sumeru",
+            bg: #172014,
+            bg-elevated: #1f2b1b,
+            panel: #283723,
+            panel-hover: #34472c,
+            border: #3b5033,
+            border-soft: #2c3d26,
+            gold: #bfd992,
+            gold-dim: #96b26c,
+            gold-soft: #bfd99226,
+            gold-faint: #bfd99212,
+            text: #e9f0dd,
+            text-dim: #c2cfb1,
+            text-faint: #87977a,
+            success: #8ed36f,
+            danger: #e07a6a,
+            map-bg: #0b1108,
+            ink: #10170d,
+            ink-text: #bfd992,
+            on-accent: #172014,
+        },
+    ];
+
+    // Текущий пресет (индекс защищён от выхода за границы).
+    out property <Palette> current: palettes[
+        Math.max(0, Math.min(palettes.length - 1, palette-index))
+    ];
+
+    // Тёмные поверхности
+    out property <color> bg: current.bg;
+    out property <color> bg-elevated: current.bg-elevated;
+    out property <color> panel: current.panel;
+    out property <color> panel-hover: current.panel-hover;
+    out property <color> border: current.border;
+    out property <color> border-soft: current.border-soft;
+
+    // Акцент
+    out property <color> gold: current.gold;
+    out property <color> gold-dim: current.gold-dim;
+    out property <color> gold-soft: current.gold-soft;
+    out property <color> gold-faint: current.gold-faint;
 
     // Текст
-    out property <color> text: #ece5d8;
-    out property <color> text-dim: #cbbda7;
-    out property <color> text-faint: #8b93a1;
+    out property <color> text: current.text;
+    out property <color> text-dim: current.text-dim;
+    out property <color> text-faint: current.text-faint;
 
-    out property <color> success: #7bc86c;
-    out property <color> danger: #e06c5f;
+    out property <color> success: current.success;
+    out property <color> danger: current.danger;
 
-    out property <color> map-bg: #0d1117;
-    // Тёмная «чернильная» кнопка, как Reset на сайте
-    out property <color> ink: #171a21;
+    out property <color> map-bg: current.map-bg;
+    // Контрастная «чернильная» кнопка.
+    out property <color> ink: current.ink;
+    out property <color> ink-text: current.ink-text;
+    // Текст/значок поверх акцентной заливки.
+    out property <color> on-accent: current.on-accent;
 
     out property <length> radius: 14px;
     out property <length> radius-small: 9px;
+
+    public function apply-palette(index: int) {
+        palette-index = Math.max(0, Math.min(palettes.length - 1, index));
+    }
 }

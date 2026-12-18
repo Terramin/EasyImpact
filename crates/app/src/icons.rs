@@ -54,6 +54,11 @@ impl IconService {
         }
     }
 
+    /// Иконка вытеснена из кэша картинок: разрешаем запросить её снова.
+    pub fn release(&self, label_id: i64) {
+        self.shared.requested.lock().unwrap().remove(&label_id);
+    }
+
     pub fn drain_results(&self) -> Vec<IconResult> {
         std::mem::take(&mut *self.shared.results.lock().unwrap())
     }

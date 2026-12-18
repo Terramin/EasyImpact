@@ -6,6 +6,9 @@ members = ["crates/app", "crates/core"]
 version = "0.1.0"
 edition = "2024"
 
+[profile.release]
+opt-level = 3
+
 [workspace.dependencies]
 slint = "1.19"
 slint-build = "1.19"

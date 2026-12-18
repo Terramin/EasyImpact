@@ -9,6 +9,7 @@ Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public class WinCapX {
     public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
@@ -18,6 +19,7 @@ public class WinCapX {
     [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int t, bool repaint);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
 }
@@ -27,8 +29,9 @@ public class WinCapX {
 $pids = @(Get-Process easyimpact -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
 if ($pids.Count -eq 0) { Write-Output "easyimpact is not running"; exit 1 }
 
+# Выбираем окно приложения (заголовок EasyImpact), а не консоль процесса.
 $script:best = [IntPtr]::Zero
-$script:bestArea = 0
+$script:bestScore = -1
 $cb = [WinCapX+EnumProc]{
     param($h, $l)
     $owner = 0
@@ -37,8 +40,13 @@ $cb = [WinCapX+EnumProc]{
         $rr = New-Object WinCapX+RECT
         [WinCapX]::GetWindowRect($h, [ref]$rr) | Out-Null
         $area = ($rr.Right - $rr.Left) * ($rr.Bottom - $rr.Top)
-        if ($area -gt $script:bestArea) {
-            $script:bestArea = $area
+        $sb = New-Object System.Text.StringBuilder 256
+        [WinCapX]::GetWindowText($h, $sb, 256) | Out-Null
+        $title = $sb.ToString()
+        $score = $area
+        if ($title -eq "EasyImpact") { $score += 1000000000 }
+        if ($score -gt $script:bestScore) {
+            $script:bestScore = $score
             $script:best = $h
         }
     }

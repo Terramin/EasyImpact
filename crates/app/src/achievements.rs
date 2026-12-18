@@ -18,7 +18,7 @@ use serde::Deserialize;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::{
-    capture, hoyolab, vision, AchievementCategory, AchievementItem, AchievementStageItem,
+    cache, capture, hoyolab, vision, AchievementCategory, AchievementItem, AchievementStageItem,
     AchievementsApi, AppWindow, RecIndicator,
 };
 
@@ -58,14 +58,143 @@ struct RawStage {
 }
 
 fn load_data() -> RawData {
-    if let Some(dir) = hoyolab::offline_dir() {
-        if let Ok(bytes) = fs::read(dir.join("achievements.json")) {
-            if let Ok(data) = serde_json::from_slice(&bytes) {
-                return data;
+    let timing = std::env::var_os("EASYIMPACT_TIMING").is_some();
+    let t0 = std::time::Instant::now();
+    let cache_path = hoyolab::cache_dir().join("achievements.bin");
+    const MAGIC: &[u8; 8] = b"EIPA\0\0\x01\0";
+
+    // Рядом с приложением может лежать более свежий achievements.json.
+    let offline = hoyolab::offline_dir()
+        .map(|dir| dir.join("achievements.json"))
+        .filter(|path| path.is_file());
+
+    let data = if let Some(path) = offline {
+        if let Ok(bytes) = fs::read(&path) {
+            if let Some(stamp) = cache::Stamp::for_file(&path) {
+                if let Some(data) = cache::load(&cache_path, MAGIC, stamp, read_data) {
+                    if timing {
+                        eprintln!("[timing] achievements: binary cache hit, {:?}", t0.elapsed());
+                    }
+                    return data;
+                }
             }
+            match serde_json::from_slice::<RawData>(&bytes) {
+                Ok(data) => {
+                    if let Some(stamp) = cache::Stamp::for_file(&path) {
+                        cache::save(&cache_path, MAGIC, stamp, |w| write_data(w, &data));
+                    }
+                    data
+                }
+                Err(_) => embedded_data(&cache_path),
+            }
+        } else {
+            embedded_data(&cache_path)
+        }
+    } else {
+        embedded_data(&cache_path)
+    };
+    if timing {
+        eprintln!("[timing] achievements: parsed in {:?}", t0.elapsed());
+    }
+    data
+}
+
+fn embedded_data(cache_path: &Path) -> RawData {
+    let stamp = cache::Stamp::for_bytes(cache::KIND_EMBEDDED, EMBEDDED_DATA.as_bytes());
+    const MAGIC: &[u8; 8] = b"EIPA\0\0\x01\0";
+    if let Some(data) = cache::load(cache_path, MAGIC, stamp, read_data) {
+        return data;
+    }
+    let data = serde_json::from_str(EMBEDDED_DATA).expect("embedded achievements.json");
+    cache::save(cache_path, MAGIC, stamp, |w| write_data(w, &data));
+    data
+}
+
+fn read_data(r: &mut cache::Reader<'_>) -> Option<RawData> {
+    let categories_len = r.u32()? as usize;
+    let mut categories = Vec::with_capacity(categories_len);
+    for _ in 0..categories_len {
+        categories.push(RawCategory {
+            id: r.i64()?,
+            name_en: r.str()?,
+            name_ru: r.str()?,
+        });
+    }
+    let achievements_len = r.u32()? as usize;
+    let mut achievements = Vec::with_capacity(achievements_len);
+    for _ in 0..achievements_len {
+        let id = r.i64()?;
+        let category_id = r.i64()?;
+        let name_en = r.str()?;
+        let name_ru = r.str()?;
+        let stages_len = r.u32()? as usize;
+        let mut stages = Vec::with_capacity(stages_len);
+        for _ in 0..stages_len {
+            stages.push(RawStage {
+                id: r.i64()?,
+                desc_en: r.str()?,
+                desc_ru: r.str()?,
+                primo: r.i64()?,
+                tier: r.i64()?,
+            });
+        }
+        achievements.push(RawAchievement {
+            id,
+            category_id,
+            name_en,
+            name_ru,
+            stages,
+        });
+    }
+    Some(RawData {
+        categories,
+        achievements,
+    })
+}
+
+fn write_data(w: &mut cache::Writer, data: &RawData) {
+    w.u32(data.categories.len() as u32);
+    for c in &data.categories {
+        w.i64(c.id);
+        w.str(&c.name_en);
+        w.str(&c.name_ru);
+    }
+    w.u32(data.achievements.len() as u32);
+    for a in &data.achievements {
+        w.i64(a.id);
+        w.i64(a.category_id);
+        w.str(&a.name_en);
+        w.str(&a.name_ru);
+        w.u32(a.stages.len() as u32);
+        for s in &a.stages {
+            w.i64(s.id);
+            w.str(&s.desc_en);
+            w.str(&s.desc_ru);
+            w.i64(s.primo);
+            w.i64(s.tier);
         }
     }
-    serde_json::from_str(EMBEDDED_DATA).expect("embedded achievements.json")
+}
+
+/// Нормализованный текст достижения для поиска: название и описания этапов
+/// на обоих языках, разделённые переводом строки (запрос не может «склеить»
+/// конец одного поля с началом другого).
+fn search_text(achievement: &RawAchievement) -> String {
+    let mut text = String::new();
+    let parts = [&achievement.name_ru, &achievement.name_en].into_iter().chain(
+        achievement
+            .stages
+            .iter()
+            .flat_map(|stage| [&stage.desc_ru, &stage.desc_en]),
+    );
+    for part in parts {
+        let normalized = vision::normalize(part);
+        if !normalized.is_empty() {
+            text.push_str(&normalized);
+            text.push('\n');
+        }
+    }
+    text
 }
 
 // ── События фонового распознавания ──────────────────────────────────────────
@@ -297,9 +426,13 @@ pub struct AchievementsController {
     by_category: HashMap<i64, Vec<usize>>,
     /// base_id -> id этапов по порядку.
     base_stages: HashMap<i64, Vec<i64>>,
+    /// Нормализованный поисковый текст каждого достижения (строится один раз).
+    search_index: Vec<String>,
     done: HashSet<i64>,
     active_category: i64,
     search: String,
+    /// Когда запрос перестанет меняться — отложенная пересборка списка.
+    search_pending_at: Option<std::time::Instant>,
     filter_mode: i32,
     /// Открытая карточка достижения (базовый id).
     detail: Option<i64>,
@@ -315,9 +448,19 @@ pub struct AchievementsController {
     cv_found: Vec<i64>,
     cv_frame: u32,
     cv_total: u32,
+    /// Троттлинг пересборки UI от событий CV.
+    last_cv_rebuild: Option<std::time::Instant>,
+    cv_rebuild_pending: bool,
+    last_cv_status: String,
+    last_cv_progress: f32,
     rec_overlay: Option<RecIndicator>,
     rec_timer: Option<slint::Timer>,
 }
+
+/// Пауза перед пересборкой списка после ввода в поиск.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
+/// Не чаще одной пересборки UI на поток распознанных кадров.
+const CV_REBUILD_INTERVAL: Duration = Duration::from_millis(250);
 
 impl AchievementsController {
     pub fn new(ui: slint::Weak<AppWindow>) -> Self {
@@ -340,15 +483,18 @@ impl AchievementsController {
             .find(|c| by_category.contains_key(&c.id))
             .map(|c| c.id)
             .unwrap_or(0);
+        let search_index: Vec<String> = data.achievements.iter().map(search_text).collect();
 
         let mut controller = Self {
             ui,
             data,
             by_category,
             base_stages,
+            search_index,
             done: load_progress(),
             active_category,
             search: String::new(),
+            search_pending_at: None,
             filter_mode: 0,
             detail: None,
             categories_model: ModelRc::default(),
@@ -360,6 +506,10 @@ impl AchievementsController {
             cv_found: Vec::new(),
             cv_frame: 0,
             cv_total: 0,
+            last_cv_rebuild: None,
+            cv_rebuild_pending: false,
+            last_cv_status: String::new(),
+            last_cv_progress: -1.0,
             rec_overlay: None,
             rec_timer: None,
         };
@@ -450,6 +600,21 @@ impl AchievementsController {
                         a.stages.iter().all(|s| self.done.contains(&s.id))
                     })
                     .count();
+                // Процент — по этапам, чтобы полоса совпадала с общим прогрессом.
+                let stage_total: usize = indices
+                    .iter()
+                    .map(|i| self.data.achievements[*i].stages.len())
+                    .sum();
+                let stage_done: usize = indices
+                    .iter()
+                    .map(|i| {
+                        self.data.achievements[*i]
+                            .stages
+                            .iter()
+                            .filter(|s| self.done.contains(&s.id))
+                            .count()
+                    })
+                    .sum();
                 Some(AchievementCategory {
                     id: category.id as i32,
                     name: SharedString::from(if ru {
@@ -459,7 +624,11 @@ impl AchievementsController {
                     }),
                     done: done as i32,
                     total: total as i32,
-                    percent: done as f32 / total as f32,
+                    percent: if stage_total > 0 {
+                        stage_done as f32 / stage_total as f32
+                    } else {
+                        0.0
+                    },
                 })
             })
             .collect();
@@ -492,6 +661,7 @@ impl AchievementsController {
     }
 
     fn rebuild_items(&mut self) {
+        self.search_pending_at = None;
         let ru = self.ru();
         let needle = vision::normalize(&self.search);
         let searching = !needle.is_empty();
@@ -515,19 +685,8 @@ impl AchievementsController {
                 &achievement.name_en
             };
 
-            if searching {
-                // Ищем по названию и описаниям этапов на обоих языках.
-                let name_hit = [&achievement.name_ru, &achievement.name_en]
-                    .iter()
-                    .any(|n| vision::normalize(n).contains(&needle));
-                let desc_hit = achievement.stages.iter().any(|s| {
-                    [&s.desc_ru, &s.desc_en]
-                        .iter()
-                        .any(|d| vision::normalize(d).contains(&needle))
-                });
-                if !name_hit && !desc_hit {
-                    continue;
-                }
+            if searching && !self.search_index[index].contains(&needle) {
+                continue;
             }
 
             let done_count = achievement
@@ -547,7 +706,7 @@ impl AchievementsController {
                 .iter()
                 .find(|s| !self.done.contains(&s.id))
                 .or_else(|| achievement.stages.last());
-            let (description, primo, tier) = match next {
+            let (description, primo, _tier) = match next {
                 Some(stage) => (
                     if ru {
                         stage.desc_ru.clone()
@@ -565,7 +724,8 @@ impl AchievementsController {
                 name: SharedString::from(name),
                 description: SharedString::from(description),
                 primo: SharedString::from(primo.to_string()),
-                tier: tier as i32,
+                stages_total: achievement.stages.len() as i32,
+                stages_done: done_count as i32,
                 progress: if achievement.stages.len() > 1 {
                     SharedString::from(format!("{done_count}/{}", achievement.stages.len()))
                 } else {
@@ -595,6 +755,8 @@ impl AchievementsController {
             api.set_category_name(SharedString::from(category_name));
             api.set_active_category(self.active_category as i32);
             api.set_searching(searching);
+            // Фильтр мог быть переключён и из Rust — чипы всегда показывают актуальный режим.
+            api.set_filter_mode(self.filter_mode);
         }
     }
 
@@ -654,6 +816,11 @@ impl AchievementsController {
         }));
         api.set_detail_category(SharedString::from(self.category_name(achievement.category_id, ru)));
         api.set_detail_summary(SharedString::from(summary));
+        api.set_detail_progress(if total > 0 {
+            done_count as f32 / total as f32
+        } else {
+            0.0
+        });
         if apply_model(&mut self.detail_model, stages, |stage| stage.id as i64) {
             api.set_detail_stages(self.detail_model.clone());
         }
@@ -677,8 +844,50 @@ impl AchievementsController {
     }
 
     pub fn search(&mut self, text: String) {
+        // Список пересобирается не на каждую букву, а после паузы в наборе.
         self.search = text;
-        self.rebuild_items();
+        self.search_pending_at = Some(std::time::Instant::now());
+    }
+
+    /// Вставить текст из буфера обмена в поиск (Ctrl+V и кнопка «Вставить»).
+    /// Встроенный шорткат вставки в TextInput на Windows не срабатывает,
+    /// поэтому читаем буфер сами.
+    pub fn paste_search(&mut self) {
+        // Буфер обмена может быть на миг занят другим процессом - пробуем несколько раз.
+        let mut text = None;
+        for _ in 0..5 {
+            if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                if let Ok(value) = clipboard.get_text() {
+                    text = Some(value);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let Some(text) = text else { return };
+        // Поиск однострочный: переводы строк заменяем пробелами.
+        let text: String = text
+            .chars()
+            .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+            .collect();
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            ui.global::<AchievementsApi>()
+                .set_search_text(SharedString::from(&text));
+        }
+        self.search(text);
+    }
+
+    /// Применить отложенный поиск, если пауза уже выдержана.
+    fn flush_search(&mut self) {
+        if let Some(at) = self.search_pending_at {
+            if at.elapsed() >= SEARCH_DEBOUNCE {
+                self.rebuild_items();
+            }
+        }
     }
 
     pub fn set_filter(&mut self, mode: i32) {
@@ -689,6 +898,24 @@ impl AchievementsController {
     pub fn toggle_language(&mut self) {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_ru(!ui.get_ru());
+        }
+        self.rebuild_all();
+    }
+
+    /// Применить язык из настроек (без переключения).
+    pub fn set_language(&mut self, ru: bool) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_ru(ru);
+        }
+        self.rebuild_all();
+    }
+
+    /// Перечитать прогресс после входа или смены профиля.
+    pub fn reload_account_data(&mut self) {
+        self.done = load_progress();
+        self.detail = None;
+        if let Some(ui) = self.ui.upgrade() {
+            ui.global::<AchievementsApi>().set_detail_open(false);
         }
         self.rebuild_all();
     }
@@ -730,6 +957,9 @@ impl AchievementsController {
         self.cv_found.clear();
         self.cv_frame = 0;
         self.cv_total = 0;
+        self.last_cv_status.clear();
+        self.last_cv_progress = -1.0;
+        self.cv_rebuild_pending = false;
         self.cv_running = true;
         self.set_cv_running(true);
         self.set_cv_progress(0.0);
@@ -881,6 +1111,8 @@ impl AchievementsController {
 
     /// Забрать результаты фонового распознавания.
     pub fn poll(&mut self) {
+        self.flush_search();
+
         let events: Vec<CvEvent> = self
             .cv_rx
             .as_ref()
@@ -916,6 +1148,27 @@ impl AchievementsController {
         }
         if changed {
             save_progress(&self.done);
+            let due = self
+                .last_cv_rebuild
+                .map(|t| t.elapsed() >= CV_REBUILD_INTERVAL)
+                .unwrap_or(true);
+            if due {
+                self.last_cv_rebuild = Some(std::time::Instant::now());
+                self.cv_rebuild_pending = false;
+                self.rebuild_all();
+            } else {
+                // Не пересобираем весь список на каждый распознанный кадр.
+                self.cv_rebuild_pending = true;
+            }
+        }
+        if self.cv_rebuild_pending
+            && self
+                .last_cv_rebuild
+                .map(|t| t.elapsed() >= CV_REBUILD_INTERVAL)
+                .unwrap_or(true)
+        {
+            self.cv_rebuild_pending = false;
+            self.last_cv_rebuild = Some(std::time::Instant::now());
             self.rebuild_all();
         }
 
@@ -999,7 +1252,13 @@ impl AchievementsController {
             .collect()
     }
 
-    fn set_cv_status(&self, text: &str) {
+    fn set_cv_status(&mut self, text: &str) {
+        // Одинаковый статус не гоняем в UI повторно.
+        if self.last_cv_status == text {
+            return;
+        }
+        self.last_cv_status.clear();
+        self.last_cv_status.push_str(text);
         if let Some(ui) = self.ui.upgrade() {
             ui.global::<AchievementsApi>()
                 .set_cv_status(SharedString::from(text));
@@ -1012,7 +1271,11 @@ impl AchievementsController {
         }
     }
 
-    fn set_cv_progress(&self, value: f32) {
+    fn set_cv_progress(&mut self, value: f32) {
+        if (value - self.last_cv_progress).abs() < f32::EPSILON {
+            return;
+        }
+        self.last_cv_progress = value;
         if let Some(ui) = self.ui.upgrade() {
             ui.global::<AchievementsApi>().set_cv_progress(value);
         }
@@ -1040,13 +1303,15 @@ fn capture_worker(
         };
         match captured {
             Ok(frame) => {
+                // Кадр сохраняется в один и тот же файл и освобождается сразу
+                // после распознавания — кадры не копятся в памяти.
                 if frame.image.save(&frame_path).is_ok() {
                     frames += 1;
                     let _ = tx.send(CvEvent::Frame {
                         index: frames,
                         total: 0,
                     });
-                    process_frame(&frame_path, &names, &categories, ru, &tx, &mut seen);
+                    process_frame(&frame_path, &names, &categories, ru, &tx, &mut seen, &cancel);
                     if frames == 1 {
                         let _ = tx.send(CvEvent::Status(tr(
                             ru,
@@ -1074,6 +1339,7 @@ fn capture_worker(
             waited += 1;
         }
     }
+    let _ = std::fs::remove_file(&frame_path);
     let _ = tx.send(CvEvent::Finished {
         cancelled: true,
         frames,
@@ -1102,7 +1368,7 @@ fn folder_worker(
             index: index as u32 + 1,
             total,
         });
-        match vision::ocr_image(path) {
+        match vision::ocr_image_with_cancel(path, Some(&cancel)) {
             Ok(lines) => {
                 let scan = analyze_lines(&lines, &names, &categories);
                 if scan.recognized {
@@ -1128,6 +1394,10 @@ fn folder_worker(
                 }
             }
             Err(err) => {
+                if cancel.load(Ordering::SeqCst) {
+                    cancelled = true;
+                    break;
+                }
                 let _ = tx.send(CvEvent::Status(tr(
                     ru,
                     &format!("Кадр {}/{}: OCR ошибка: {err}", index + 1, total),
@@ -1151,15 +1421,21 @@ fn process_frame(
     ru: bool,
     tx: &Sender<CvEvent>,
     seen: &mut HashSet<i64>,
+    cancel: &AtomicBool,
 ) {
-    let lines = match vision::ocr_image(path) {
+    if cancel.load(Ordering::SeqCst) {
+        return;
+    }
+    let lines = match vision::ocr_image_with_cancel(path, Some(cancel)) {
         Ok(lines) => lines,
         Err(err) => {
-            let _ = tx.send(CvEvent::Status(tr(
-                ru,
-                &format!("OCR ошибка: {err}"),
-                &format!("OCR error: {err}"),
-            )));
+            if !cancel.load(Ordering::SeqCst) {
+                let _ = tx.send(CvEvent::Status(tr(
+                    ru,
+                    &format!("OCR ошибка: {err}"),
+                    &format!("OCR error: {err}"),
+                )));
+            }
             return;
         }
     };
@@ -1244,7 +1520,7 @@ fn list_frames(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn progress_path() -> PathBuf {
-    hoyolab::cache_dir().join("achievements_progress.json")
+    crate::account::user_data_dir().join("achievements_progress.json")
 }
 
 fn load_progress() -> HashSet<i64> {
@@ -1258,7 +1534,10 @@ fn load_progress() -> HashSet<i64> {
 fn save_progress(done: &HashSet<i64>) {
     let ids: Vec<i64> = done.iter().copied().collect();
     if let Ok(bytes) = serde_json::to_vec(&ids) {
-        let _ = fs::write(progress_path(), bytes);
+        if fs::write(progress_path(), bytes).is_ok() {
+            // Автоматическая резервная копия (с троттлингом).
+            let _ = crate::backup::auto_backup();
+        }
     }
 }
 

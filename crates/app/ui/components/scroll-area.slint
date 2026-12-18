@@ -1,0 +1,84 @@
+import { Theme } from "../theme.slint";
+
+// Прокручиваемая область с красивым золотым скроллбаром.
+// Содержимое кладётся вертикальным списком.
+export component ScrollArea inherits Rectangle {
+    clip: true;
+
+    flick := Flickable {
+        width: parent.width;
+        height: parent.height;
+        content-width: self.width;
+        content-height: content.preferred-height;
+
+        content := VerticalLayout {
+            width: flick.width;
+            @children
+        }
+    }
+
+    property <bool> can-scroll: flick.content-height > flick.height + 1px;
+    property <length> track-height: flick.height - 8px;
+    property <length> thumb-h: flick.content-height > 0px
+        ? max(24px, root.track-height * flick.height / flick.content-height)
+        : 24px;
+    property <float> scroll-ratio: max(
+        0.0,
+        min(
+            1.0,
+            flick.content-height > flick.height
+                ? -flick.content-y / (flick.content-height - flick.height)
+                : 0.0
+        )
+    );
+
+    track := Rectangle {
+        visible: root.can-scroll;
+        x: parent.width - self.width - 2px;
+        y: 4px;
+        width: 6px;
+        height: root.track-height;
+        border-radius: 3px;
+        background: bar-ta.has-hover || bar-ta.pressed ? Theme.gold-soft : transparent;
+        animate background { duration: 120ms; }
+
+        Rectangle {
+            width: parent.width;
+            height: root.thumb-h;
+            y: (parent.height - self.height) * root.scroll-ratio;
+            border-radius: self.width / 2;
+            background: @linear-gradient(180deg, Theme.gold 0%, Theme.gold-dim 100%);
+            opacity: bar-ta.has-hover || bar-ta.pressed ? 1 : 0.8;
+            animate opacity, y { duration: 120ms; easing: ease-out; }
+        }
+    }
+
+    bar-ta := TouchArea {
+        x: track.x;
+        y: track.y;
+        width: track.width;
+        height: track.height;
+        enabled: root.can-scroll;
+
+        moved => {
+            if (self.pressed) {
+                root.scroll-to(self.mouse-y);
+            }
+        }
+        clicked => {
+            root.scroll-to(self.mouse-y);
+        }
+    }
+
+    function scroll-to(pos: length) {
+        flick.content-y = -max(
+            0.0,
+            min(
+                1.0,
+                root.track-height > root.thumb-h
+                    ? (pos - root.thumb-h / 2) / (root.track-height - root.thumb-h)
+                    : 0.0
+            )
+        ) * max(0px, flick.content-height - flick.height);
+    }
+}

@@ -1,0 +1,61 @@
+// Типы и API страницы настроек, входа в HoYoLAB и резервных копий.
+
+export struct ProfileEntry {
+    id: string,
+    name: string,
+    uid: string,
+    initial: string,
+    active: bool,
+}
+
+export global AccountApi {
+    /// Есть активный профиль HoYoLAB.
+    in-out property <bool> logged-in: false;
+    /// Показать экран входа поверх приложения (добавление профиля).
+    in-out property <bool> login-open: false;
+    /// Можно закрыть экран входа (уже есть активный профиль).
+    in-out property <bool> can-cancel: false;
+    /// 0 = cookie-строка, 1 = ltoken + ltuid.
+    in-out property <int> input-mode: 0;
+    in-out property <string> cookie-text: "";
+    in-out property <string> ltoken-text: "";
+    in-out property <string> ltuid-text: "";
+    in-out property <string> error-text: "";
+    in-out property <string> info-text: "";
+    in-out property <bool> busy: false;
+
+    in-out property <string> user-name: "";
+    in-out property <string> user-uid: "";
+    in-out property <string> user-initial: "?";
+    in-out property <[ProfileEntry]> profiles: [];
+
+    callback submit();
+    callback cancel-login();
+    callback logout();
+    callback open-login();
+    callback activate-profile(id: string);
+    callback set-input-mode(mode: int);
+    callback paste-cookie();
+}
+
+export global SettingsApi {
+    /// Индекс палитры (см. Theme.palettes).
+    in-out property <int> palette: 0;
+    in-out property <bool> ru: true;
+
+    in-out property <string> backup-status: "";
+    in-out property <int> auto-backups: 0;
+    in-out property <string> sync-status: "";
+    in-out property <bool> sync-busy: false;
+    in-out property <string> data-path: "";
+    in-out property <string> app-version: "0.1";
+
+    callback choose-palette(index: int);
+    callback choose-language(ru: bool);
+    callback export-backup();
+    callback import-backup();
+    callback open-data-dir();
+    callback sync-pull();
+    callback sync-push();
+    callback sync-refresh();
+}

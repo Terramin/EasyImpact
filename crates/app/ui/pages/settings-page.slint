@@ -1,0 +1,523 @@
+import { Theme } from "../theme.slint";
+import { ScrollArea } from "../components/scroll-area.slint";
+import { AccountApi, SettingsApi } from "../settings/types.slint";
+
+// ── Карточка-секция ──
+component Section inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle: "";
+
+    border-radius: Theme.radius;
+    background: Theme.bg-elevated;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: root.title;
+            color: Theme.gold;
+            font-size: 13px;
+            font-weight: 700;
+            letter-spacing: 0.4px;
+        }
+        Text {
+            visible: root.subtitle != "";
+            text: root.subtitle;
+            color: Theme.text-faint;
+            font-size: 10.5px;
+            wrap: word-wrap;
+        }
+
+        VerticalLayout {
+            spacing: 9px;
+            @children
+        }
+    }
+}
+
+// ── Кнопка действия ──
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 32px;
+    min-width: btn-text.preferred-width + 28px;
+    border-radius: 8px;
+    background: !root.enabled
+        ? Theme.panel
+        : (root.primary
+            ? (btn-ta.has-hover ? Theme.gold-dim : Theme.gold)
+            : (btn-ta.has-hover ? Theme.panel-hover : Theme.panel));
+    border-width: 1px;
+    border-color: root.primary ? Theme.gold : Theme.border;
+    animate background { duration: 120ms; }
+
+    btn-text := Text {
+        text: root.label;
+        color: root.primary ? Theme.on-accent : Theme.text;
+        font-size: 11.5px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: 100%;
+        height: 100%;
+    }
+
+    btn-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// ── Плитка палитры ──
+component PaletteCard inherits Rectangle {
+    in property <int> index;
+    in property <string> name;
+    in property <color> swatch-bg;
+    in property <color> swatch-accent;
+    in property <color> swatch-text;
+    in property <color> swatch-panel;
+
+    height: 74px;
+    border-radius: Theme.radius-small;
+    background: Theme.bg-elevated;
+    border-width: root.index == Theme.palette-index ? 2px : 1px;
+    border-color: root.index == Theme.palette-index ? Theme.gold : Theme.border;
+
+    HorizontalLayout {
+        padding: 10px;
+        spacing: 10px;
+
+        // Мини-превью палитры.
+        Rectangle {
+            width: 46px;
+            height: 46px;
+            border-radius: 8px;
+            background: root.swatch-bg;
+            border-width: 1px;
+            border-color: root.swatch-panel;
+
+            Rectangle {
+                x: 6px;
+                y: 6px;
+                width: parent.width - 12px;
+                height: 16px;
+                border-radius: 4px;
+                background: root.swatch-panel;
+            }
+            Rectangle {
+                x: 6px;
+                y: 27px;
+                width: 16px;
+                height: 10px;
+                border-radius: 3px;
+                background: root.swatch-accent;
+            }
+            Rectangle {
+                x: 26px;
+                y: 29px;
+                width: 12px;
+                height: 6px;
+                border-radius: 3px;
+                background: root.swatch-text;
+            }
+        }
+
+        VerticalLayout {
+            vertical-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.name;
+                color: Theme.text;
+                font-size: 12px;
+                font-weight: 600;
+                overflow: elide;
+                wrap: no-wrap;
+            }
+            Text {
+                text: root.index == Theme.palette-index
+                    ? (SettingsApi.ru ? "выбрана" : "selected")
+                    : (SettingsApi.ru ? "нажмите, чтобы применить" : "click to apply");
+                color: root.index == Theme.palette-index ? Theme.gold : Theme.text-faint;
+                font-size: 9.5px;
+                overflow: elide;
+                wrap: no-wrap;
+            }
+        }
+    }
+
+    pal-ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { SettingsApi.choose-palette(root.index); }
+    }
+}
+
+// ── Вкладка языка ──
+component LanguageTab inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+
+    height: 30px;
+    width: lang-text.preferred-width + 30px;
+    border-radius: 8px;
+    background: root.active ? Theme.gold-soft : (lang-ta.has-hover ? Theme.panel-hover : Theme.panel);
+    border-width: 1px;
+    border-color: root.active ? Theme.gold : Theme.border;
+
+    lang-text := Text {
+        text: root.label;
+        color: root.active ? Theme.gold : Theme.text-dim;
+        font-size: 11.5px;
+        font-weight: root.active ? 700 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: 100%;
+        height: 100%;
+    }
+
+    lang-ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// ── Строка профиля ──
+component ProfileRow inherits Rectangle {
+    in property <string> profile-name;
+    in property <string> profile-uid;
+    in property <string> profile-initial;
+    in property <bool> active;
+    callback clicked();
+
+    height: 38px;
+    border-radius: 8px;
+    background: root.active ? Theme.gold-soft : (row-ta.has-hover ? Theme.panel-hover : Theme.panel);
+    border-width: 1px;
+    border-color: root.active ? Theme.gold : Theme.border;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        Rectangle {
+            width: 24px;
+            height: 24px;
+            border-radius: 12px;
+            background: root.active ? Theme.gold : Theme.panel-hover;
+            Text {
+                text: root.profile-initial;
+                color: root.active ? Theme.on-accent : Theme.text-dim;
+                font-size: 11px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                width: 100%;
+                height: 100%;
+            }
+        }
+        Text {
+            text: root.profile-name;
+            color: root.active ? Theme.gold : Theme.text;
+            font-size: 11.5px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+            wrap: no-wrap;
+        }
+        Text {
+            visible: root.profile-uid != "";
+            text: "UID " + root.profile-uid;
+            color: Theme.text-faint;
+            font-size: 10px;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.active ? "✓" : "→";
+            color: root.active ? Theme.gold : Theme.text-faint;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+    }
+
+    row-ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SettingsPage inherits Rectangle {
+    background: transparent;
+
+    ScrollArea {
+        VerticalLayout {
+            width: parent.width;
+            padding: 22px;
+            spacing: 14px;
+
+            // ── Заголовок ──
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: SettingsApi.ru ? "Настройки" : "Settings";
+                    color: Theme.text;
+                    font-size: 23px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: SettingsApi.ru
+                        ? "Аккаунт HoYoLAB, внешний вид и резервные копии"
+                        : "HoYoLAB account, appearance and backups";
+                    color: Theme.text-faint;
+                    font-size: 11.5px;
+                }
+            }
+
+            // ── Аккаунт ──
+            Section {
+                title: SettingsApi.ru ? "Аккаунт HoYoLAB" : "HoYoLAB account";
+
+                HorizontalLayout {
+                    spacing: 12px;
+
+                    Rectangle {
+                        width: 44px;
+                        height: 44px;
+                        border-radius: 22px;
+                        background: Theme.gold;
+                        Text {
+                            text: AccountApi.user-initial;
+                            color: Theme.on-accent;
+                            font-size: 18px;
+                            font-weight: 800;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            width: 100%;
+                            height: 100%;
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 2px;
+                        Text {
+                            text: AccountApi.logged-in
+                                ? AccountApi.user-name
+                                : (SettingsApi.ru ? "Вход не выполнен" : "Not signed in");
+                            color: Theme.text;
+                            font-size: 14px;
+                            font-weight: 600;
+                            overflow: elide;
+                            wrap: no-wrap;
+                        }
+                        Text {
+                            text: AccountApi.user-uid != ""
+                                ? "HoYoLAB UID " + AccountApi.user-uid
+                                : (SettingsApi.ru
+                                    ? "Подключите аккаунт, чтобы синхронизировать карту"
+                                    : "Connect an account to sync the map");
+                            color: Theme.text-faint;
+                            font-size: 10.5px;
+                            overflow: elide;
+                            wrap: no-wrap;
+                        }
+                    }
+
+                    ActionButton {
+                        visible: AccountApi.logged-in;
+                        label: SettingsApi.ru ? "Выйти" : "Sign out";
+                        clicked => { AccountApi.logout(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    ActionButton {
+                        primary: true;
+                        label: SettingsApi.ru ? "Добавить профиль" : "Add profile";
+                        clicked => { AccountApi.open-login(); }
+                    }
+                    ActionButton {
+                        label: SettingsApi.ru ? "Обновить профиль" : "Refresh profile";
+                        enabled: AccountApi.logged-in && !SettingsApi.sync-busy;
+                        clicked => { SettingsApi.sync-refresh(); }
+                    }
+                }
+
+                if AccountApi.profiles.length > 0 : VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: SettingsApi.ru ? "Профили на этом компьютере" : "Profiles on this computer";
+                        color: Theme.text-faint;
+                        font-size: 10px;
+                        font-weight: 600;
+                    }
+                    for p in AccountApi.profiles : ProfileRow {
+                        profile-name: p.name;
+                        profile-uid: p.uid;
+                        profile-initial: p.initial;
+                        active: p.active;
+                        clicked => { AccountApi.activate-profile(p.id); }
+                    }
+                }
+            }
+
+            // ── Синхронизация ──
+            Section {
+                title: SettingsApi.ru ? "Синхронизация с картой HoYoLAB" : "HoYoLAB map sync";
+                subtitle: SettingsApi.ru
+                    ? "Отмеченные метки («собрано») переносятся между приложением и аккаунтом HoYoLAB. Прогресс достижений в API карты не входит и хранится локально."
+                    : "Marked pins (collected) are transferred between the app and your HoYoLAB account. Achievement progress is not part of the map API and stays local.";
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    ActionButton {
+                        primary: true;
+                        label: SettingsApi.ru ? "Подтянуть с HoYoLAB" : "Pull from HoYoLAB";
+                        enabled: AccountApi.logged-in && !SettingsApi.sync-busy;
+                        clicked => { SettingsApi.sync-pull(); }
+                    }
+                    ActionButton {
+                        label: SettingsApi.ru ? "Отправить на HoYoLAB" : "Push to HoYoLAB";
+                        enabled: AccountApi.logged-in && !SettingsApi.sync-busy;
+                        clicked => { SettingsApi.sync-push(); }
+                    }
+                    ActionButton {
+                        label: SettingsApi.ru ? "Обновить" : "Refresh";
+                        enabled: AccountApi.logged-in && !SettingsApi.sync-busy;
+                        clicked => { SettingsApi.sync-refresh(); }
+                    }
+                }
+
+                Text {
+                    visible: SettingsApi.sync-status != "";
+                    text: SettingsApi.sync-status;
+                    color: SettingsApi.sync-busy ? Theme.gold : Theme.text-dim;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+            }
+
+            // ── Внешний вид ──
+            Section {
+                title: SettingsApi.ru ? "Внешний вид" : "Appearance";
+                subtitle: SettingsApi.ru
+                    ? "Палитра применяется мгновенно и сохраняется в профиле."
+                    : "The palette applies instantly and is saved in the profile.";
+
+                GridLayout {
+                    width: parent.width;
+                    spacing: 8px;
+                    for p[i] in Theme.palettes : PaletteCard {
+                        col: Math.mod(i, 2);
+                        row: (i - Math.mod(i, 2)) / 2;
+                        index: i;
+                        name: SettingsApi.ru ? p.name-ru : p.name-en;
+                        swatch-bg: p.bg;
+                        swatch-accent: p.gold;
+                        swatch-text: p.text;
+                        swatch-panel: p.panel;
+                    }
+                }
+
+                Rectangle { height: 2px; background: transparent; }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: SettingsApi.ru ? "Язык" : "Language";
+                        color: Theme.text-dim;
+                        font-size: 11.5px;
+                        vertical-alignment: center;
+                    }
+                    LanguageTab {
+                        label: "RU";
+                        active: SettingsApi.ru;
+                        clicked => { SettingsApi.choose-language(true); }
+                    }
+                    LanguageTab {
+                        label: "EN";
+                        active: !SettingsApi.ru;
+                        clicked => { SettingsApi.choose-language(false); }
+                    }
+                    Rectangle { }
+                }
+            }
+
+            // ── Резервные копии ──
+            Section {
+                title: SettingsApi.ru ? "Резервные копии" : "Backups";
+                subtitle: SettingsApi.ru
+                    ? "Экспорт включает прогресс, метки, настройки и список профилей (без токенов). Автокопии создаются при изменениях и хранятся в ротации."
+                    : "Export includes progress, marks, settings and the profile list (without tokens). Auto copies are created on changes and rotated.";
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    ActionButton {
+                        primary: true;
+                        label: SettingsApi.ru ? "Экспорт…" : "Export…";
+                        clicked => { SettingsApi.export-backup(); }
+                    }
+                    ActionButton {
+                        label: SettingsApi.ru ? "Импорт…" : "Import…";
+                        clicked => { SettingsApi.import-backup(); }
+                    }
+                    Rectangle { }
+                    Text {
+                        text: (SettingsApi.ru ? "Автокопий: " : "Auto copies: ") + SettingsApi.auto-backups;
+                        color: Theme.text-faint;
+                        font-size: 10.5px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Text {
+                    visible: SettingsApi.backup-status != "";
+                    text: SettingsApi.backup-status;
+                    color: Theme.text-dim;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+            }
+
+            // ── Данные ──
+            Section {
+                title: SettingsApi.ru ? "Данные приложения" : "Application data";
+                subtitle: SettingsApi.ru
+                    ? "У каждого профиля свой каталог: метки, достижения, настройки и состояние синхронизации."
+                    : "Each profile has its own folder: marks, achievements, settings and sync state.";
+
+                Text {
+                    text: SettingsApi.data-path;
+                    color: Theme.text-dim;
+                    font-size: 10.5px;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    ActionButton {
+                        label: SettingsApi.ru ? "Открыть папку" : "Open folder";
+                        clicked => { SettingsApi.open-data-dir(); }
+                    }
+                    Rectangle { }
+                    Text {
+                        text: "EasyImpact v" + SettingsApi.app-version + " · Slint 1.19 · Rust";
+                        color: Theme.text-faint;
+                        font-size: 10px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}

@@ -7,6 +7,18 @@
 # cargo run --example offline_assets (254 МБ, в git не храним)
 /data/offline/
 
+# Временные скриншоты и логи отладки
+/shot*.png
+/v*.png
+/t*.png
+/s*.png
+/zoom*.png
+/crop-markers.png
+/edge-*.png
+/*.log
+/out*.txt
+/err*.txt
+
 # ОС и редакторы
 .DS_Store
 Thumbs.db

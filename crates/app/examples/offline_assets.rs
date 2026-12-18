@@ -168,6 +168,8 @@ fn download_many(items: Vec<(PathBuf, String)>, label: &str) {
                     {
                         Ok(bytes) => {
                             let _ = fs::write(&path, &bytes);
+                            // Вежливая пауза, чтобы сервер не отдал 429.
+                            thread::sleep(Duration::from_millis(200));
                         }
                         Err(err) => eprintln!("{url}: {err}"),
                     }

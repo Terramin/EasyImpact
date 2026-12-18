@@ -8,6 +8,15 @@ export component MapCanvas inherits Rectangle {
 
     property <length> last-x: 0px;
     property <length> last-y: 0px;
+    property <bool> pulse: false;
+    property <float> skeleton-opacity: root.pulse ? 0.55 : 0.22;
+
+    Timer {
+        interval: 900ms;
+        // Пульсация нужна только на экране загрузки: не крутим анимации постоянно.
+        running: MapApi.loading;
+        triggered => { root.pulse = !root.pulse; }
+    }
 
     // Подсказка при наведении: одна на всю карту, рисуется поверх маркеров.
     property <int> hover-id: -1;
@@ -46,7 +55,9 @@ export component MapCanvas inherits Rectangle {
         KeyBinding { keys: @keys(HyphenMinus); activated => { MapApi.zoom-by(-0.5); } }
         KeyBinding { keys: @keys(Digit0); activated => { MapApi.reset-view(); } }
 
-        init => { map-focus.focus(); }
+        // Фокус не захватываем сами: скрытая страница карты иначе отбирает
+        // клавиатуру у TextInput на других страницах и экране входа.
+        // Фокус ставится только по клику на карту (см. pointer-event ниже).
 
         // Приём событий карты: объявлен до маркеров, чтобы клики по меткам
         // доставались самим меткам (более поздние элементы выше по z-порядку).
@@ -84,8 +95,8 @@ export component MapCanvas inherits Rectangle {
 
         // ── Тайлы ──
         for tile in MapApi.tiles : Image {
-            x: tile.x;
-            y: tile.y;
+            x: tile.x + MapApi.tile-offset-x;
+            y: tile.y + MapApi.tile-offset-y;
             width: tile.size;
             height: tile.size;
             source: tile.source;
@@ -93,9 +104,14 @@ export component MapCanvas inherits Rectangle {
         }
 
         // ── Маркеры ──
-        for m in MapApi.markers : Rectangle {
+        marker-layer := Rectangle {
+            x: MapApi.marker-offset-x;
+            y: MapApi.marker-offset-y;
+
+            for m in MapApi.markers : Rectangle {
             x: m.x - m.size / 2;
-            y: m.y - m.size / 2;
+            // Остриё «пина» указывает на точку.
+            y: m.y - m.size;
             width: m.size;
             height: m.size;
             background: transparent;
@@ -115,16 +131,16 @@ export component MapCanvas inherits Rectangle {
                     width: 100%;
                     height: 100%;
                     border-radius: self.width / 2;
-                    background: @linear-gradient(180deg, #ddc391 0%, #bfa066 100%);
+                    background: Theme.gold;
                     border-width: 2px;
-                    border-color: #f5efdf;
+                    border-color: Theme.text;
                     drop-shadow-color: #00000066;
                     drop-shadow-blur: 6px;
                     drop-shadow-offset-y: 2px;
 
                     Text {
                         text: m.count;
-                        color: #2f3540;
+                        color: Theme.on-accent;
                         font-size: m.badge-font;
                         font-weight: m.badge-font > 10px ? 800 : 700;
                         horizontal-alignment: center;
@@ -134,26 +150,53 @@ export component MapCanvas inherits Rectangle {
                     }
                 }
 
-                if (!m.cluster && m.has-icon) : Image {
-                    // Иконка одиночной метки.
+                if (!m.cluster) : Rectangle {
+                    // Круглый пин: матовый тёмный бортик и стрелочка вниз.
                     width: 100%;
                     height: 100%;
-                    source: m.icon;
-                    image-fit: contain;
-                    opacity: m.collected ? 0.35 : 1;
+                    border-radius: self.width / 2;
+                    background: Theme.bg-elevated;
+                    border-width: 1.5px;
+                    border-color: Theme.gold-dim;
+                    drop-shadow-color: #00000066;
+                    drop-shadow-blur: 5px;
+                    drop-shadow-offset-y: 1px;
+                    opacity: m.collected ? 0.4 : 1;
+
+                    Image {
+                        visible: m.has-icon;
+                        x: 3px;
+                        y: 3px;
+                        width: parent.width - 6px;
+                        height: parent.height - 6px;
+                        source: m.icon;
+                        image-fit: contain;
+                    }
+
+                    Rectangle {
+                        // Скелетон: иконка ещё грузится.
+                        visible: !m.has-icon;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: parent.width * 0.7;
+                        height: parent.height * 0.7;
+                        border-radius: self.width / 2;
+                        background: m.color;
+                        opacity: root.skeleton-opacity;
+                        animate opacity { duration: 900ms; easing: ease-in-out; }
+                    }
                 }
 
-                if (!m.cluster && !m.has-icon) : Rectangle {
-                    // Точка-заглушка, если у категории нет иконки.
+                if (!m.cluster) : Path {
+                    // Хвостик-указатель.
                     x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                    width: 9px;
-                    height: 9px;
-                    border-radius: 4.5px;
-                    background: m.color;
-                    border-width: 1.5px;
-                    border-color: #ffffffcc;
-                    opacity: m.collected ? 0.35 : 1;
+                    y: parent.height - 1px;
+                    width: 10px;
+                    height: 6px;
+                    commands: "M 0 0 L 10 0 L 5 6 Z";
+                    fill: Theme.bg-elevated;
+                    stroke: Theme.gold-dim;
+                    stroke-width: 1px;
                 }
             }
 
@@ -163,23 +206,26 @@ export component MapCanvas inherits Rectangle {
                 clicked => {
                     root.hover-id = -1;
                     root.hover-text = "";
+                    // После клика по метке горячие клавиши карты снова активны.
+                    map-focus.focus();
                     MapApi.marker-clicked(m.id);
                 }
 
                 changed has-hover => {
                     if (marker-ta.has-hover) {
-                        root.marker-hovered(m.id, m.name, m.x, m.y - m.size / 2);
+                        root.marker-hovered(m.id, m.name, m.x, m.y - m.size - 8px);
                     } else {
                         root.marker-unhovered(m.id);
                     }
                 }
             }
         }
+        }
 
         // ── Подсказка при наведении ──
         Rectangle {
             visible: root.hover-id >= 0 && root.hover-text != "";
-            width: tip-text.preferred-width + 16px;
+            width: min(tip-text.preferred-width + 16px, map-focus.width - 16px);
             height: 22px;
             x: root.hover-x < self.width / 2 + 8px
                 ? 8px
@@ -190,19 +236,22 @@ export component MapCanvas inherits Rectangle {
                 ? root.hover-y + 6px
                 : root.hover-y - self.height - 6px;
             border-radius: 6px;
-            background: #1a1e26f2;
+            background: Theme.bg-elevated;
             border-width: 1px;
-            border-color: #d3bc8e80;
+            border-color: Theme.gold-dim;
             drop-shadow-color: #00000059;
             drop-shadow-blur: 8px;
             drop-shadow-offset-y: 2px;
 
             tip-text := Text {
                 x: 8px;
+                width: parent.width - 16px;
                 y: (parent.height - self.height) / 2;
                 text: root.hover-text;
                 color: Theme.text;
                 font-size: 11px;
+                overflow: elide;
+                wrap: no-wrap;
             }
         }
     }

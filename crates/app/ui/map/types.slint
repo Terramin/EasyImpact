@@ -33,8 +33,11 @@ export struct PopupInfo {
     anchor-y: length,
     name: string,
     details: string,
+    description: string,
     icon: image,
     has-icon: bool,
+    image: image,
+    has-image: bool,
     collected: bool,
 }
 
@@ -53,11 +56,15 @@ export struct LayerGroup {
     id: int,
     name: string,
     count: string,
+    /// Сколько меток группы включено (для счётчика «N/M»).
+    enabled-count: string,
     enabled: bool,
     partial: bool,
     /// Иконка первой метки группы (как на официальной карте).
     icon: image,
     has-icon: bool,
+    /// Акцентный цвет категории (для маркера без иконки).
+    color: color,
     types: [MarkerType],
 }
 
@@ -68,16 +75,32 @@ export global MapApi {
     in-out property <int> active-group: 0;
     in-out property <[MarkerType]> active-types;
     in-out property <string> active-group-name: "";
+    /// 0 = в группе ничего не включено, 1 = часть, 2 = всё.
+    in-out property <int> active-group-state: 0;
+    /// Счётчик включённых меток группы, например «5/12».
+    in-out property <string> active-group-summary: "";
+    /// Подробная сводка по активной категории: «5 из 12 типов · 1 234 метки».
+    in-out property <string> active-group-details: "";
+    /// Доля включённых типов активной категории: 0..1.
+    in-out property <float> active-group-progress: 0;
     in-out property <PopupInfo> popup;
     in-out property <bool> loading: true;
     in-out property <string> status-text: "";
     in-out property <string> search-text: "";
+    /// Скрывать отмеченные («собрано») метки.
+    in-out property <bool> hide-collected: false;
+    /// Смещение слоя маркеров во время панорамирования (без пересборки).
+    in-out property <length> marker-offset-x: 0px;
+    in-out property <length> marker-offset-y: 0px;
+    /// Смещение слоя тайлов во время панорамирования (без пересборки).
+    in-out property <length> tile-offset-x: 0px;
+    in-out property <length> tile-offset-y: 0px;
     in-out property <string> offline-text: "";
     /// -1 = не качается, иначе 0..1
     in-out property <float> offline-progress: -1;
     in-out property <float> zoom-level: -2.5;
     in-out property <float> min-zoom: -5;
-    in-out property <float> max-zoom: 1;
+    in-out property <float> max-zoom: 3;
     /// Увеличивается при каждой пересборке модели маркеров.
     in-out property <int> marker-revision: 0;
 
@@ -86,10 +109,13 @@ export global MapApi {
     callback zoom-by(delta: float);
     callback reset-view();
     callback search-changed(text: string);
+    /// Вставить текст из системного буфера в поиск.
+    callback paste-search();
     callback toggle-language();
     callback select-group(id: int);
     callback toggle-group-enabled(id: int);
     callback toggle-type(id: int);
+    callback toggle-hide-collected();
     callback reset-filters();
     callback marker-clicked(id: int);
     callback map-clicked();

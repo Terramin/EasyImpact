@@ -6,8 +6,14 @@
 
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        OnceLock,
+    },
+    time::Duration,
 };
 
 use anyhow::{bail, Context, Result};
@@ -41,7 +47,15 @@ struct OcrWord {
 }
 
 /// Распознать текст на изображении (PNG/JPG) встроенным OCR Windows.
+/// Удобная обёртка без отмены (используется тестами).
+#[cfg(test)]
 pub fn ocr_image(path: &Path) -> Result<Vec<OcrLine>> {
+    ocr_image_with_cancel(path, None)
+}
+
+/// То же, но с возможностью прервать: процесс PowerShell убивается, когда
+/// флаг отмены выставлен (иначе скан папки ждал бы каждый кадр до конца).
+pub fn ocr_image_with_cancel(path: &Path, cancel: Option<&AtomicBool>) -> Result<Vec<OcrLine>> {
     if !path.exists() {
         bail!("файл не найден: {}", path.display());
     }
@@ -53,25 +67,73 @@ pub fn ocr_image(path: &Path) -> Result<Vec<OcrLine>> {
         None => path,
     };
 
-    let script = std::env::temp_dir().join("easyimpact_ocr.ps1");
-    fs::write(&script, include_str!("../../../tools/ocr.ps1"))
-        .context("не удалось записать OCR-скрипт")?;
-
-    let output = Command::new("powershell")
+    let script = ocr_script()?;
+    let mut child = Command::new("powershell")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(&script)
+        .arg(script)
         .arg("-Path")
         .arg(&path)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("не удалось запустить powershell")?;
 
-    if !output.status.success() {
+    // Читаем вывод в отдельных потоках, чтобы процесс не заблокировался на
+    // заполненном буфере, пока мы ждём его завершения.
+    let mut stdout = child.stdout.take().context("нет stdout у OCR")?;
+    let mut stderr = child.stderr.take().context("нет stderr у OCR")?;
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+
+    let mut cancelled = false;
+    let status = loop {
+        if let Some(flag) = cancel {
+            if flag.load(Ordering::Relaxed) {
+                cancelled = true;
+                let _ = child.kill();
+                break child.wait()?;
+            }
+        }
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => std::thread::sleep(Duration::from_millis(30)),
+        }
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+
+    if cancelled {
+        bail!("OCR отменён");
+    }
+    if !status.success() {
         bail!(
             "OCR завершился с ошибкой: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            String::from_utf8_lossy(&stderr).trim()
         );
     }
-    parse_ocr_output(&output.stdout)
+    parse_ocr_output(&stdout)
+}
+
+/// PowerShell-обвязка OCR: 5 КБ скрипта пишутся во временный файл один раз за запуск.
+fn ocr_script() -> Result<&'static PathBuf> {
+    static SCRIPT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    SCRIPT
+        .get_or_init(|| {
+            let path = std::env::temp_dir().join("easyimpact_ocr.ps1");
+            fs::write(&path, include_str!("../../../tools/ocr.ps1"))
+                .ok()
+                .map(|_| path)
+        })
+        .as_ref()
+        .context("не удалось записать OCR-скрипт")
 }
 
 fn parse_ocr_output(bytes: &[u8]) -> Result<Vec<OcrLine>> {

@@ -88,6 +88,11 @@ impl TileService {
         }
     }
 
+    /// Тайл вытеснен из кэша картинок: разрешаем запросить его снова.
+    pub fn release(&self, key: TileKey) {
+        self.shared.requested.lock().unwrap().remove(&key);
+    }
+
     /// Начать офлайн-загрузку: сбрасывает счётчики прогресса.
     pub fn begin_prefetch(&self) {
         self.shared.prefetch_total.store(0, Ordering::SeqCst);
@@ -189,6 +194,10 @@ fn worker(
         match image::load_from_memory(&bytes) {
             Ok(img) => {
                 let rgba = img.to_rgba8();
+                // Полностью прозрачные тайлы не держим в памяти.
+                if rgba.pixels().all(|p| p.0[3] == 0) {
+                    continue;
+                }
                 let (width, height) = rgba.dimensions();
                 shared.results.lock().unwrap().push(TileResult {
                     key,

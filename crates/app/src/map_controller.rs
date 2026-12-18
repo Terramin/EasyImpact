@@ -6,6 +6,7 @@ use std::{
     rc::Rc,
     sync::{Arc, Mutex},
     thread,
+    time::{Duration, Instant},
 };
 
 use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -13,6 +14,7 @@ use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use crate::{
     hoyolab::{self, ApiPoint, MapData},
     icons::IconService,
+    lru::LruCache,
     tiles::{TileKey, TileService},
     AppWindow, LayerGroup, MapApi, MarkerItem, MarkerType, PopupInfo, TileItem,
 };
@@ -20,9 +22,21 @@ use crate::{
 const MAX_MARKERS: usize = 1000;
 const DEFAULT_ZOOM: f64 = -2.5;
 const MIN_ZOOM: f64 = -5.0;
-const MAX_ZOOM: f64 = 1.0;
+const MAX_ZOOM: f64 = 3.0;
 /// Размер ячейки пространственного индекса маркеров (мировые единицы).
 const GRID_CELL: f64 = 512.0;
+/// Сколько тайлов держим в памяти (256×256 RGBA ≈ 256 КБ каждый).
+const TILE_CACHE: usize = 256;
+/// Кэш иконок меток: их конечное число, запас покрывает все категории.
+const ICON_CACHE: usize = 1024;
+/// Сдвиг слоя тайлов без пересборки модели, пока он меньше этого (экранные px).
+const TILE_OFFSET_LIMIT: f64 = 128.0;
+/// Запас раскладки тайлов вокруг вьюпорта, чтобы сдвиг был чем закрыть.
+const TILE_MARGIN: f64 = TILE_OFFSET_LIMIT + 40.0;
+/// Пауза перед применением поиска по меткам.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
+/// Не чаще одной пересборки маркеров/категорий на поток иконок.
+const ICON_REBUILD_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Цвета верхнеуровневых групп маркеров (порядок дерева Hoyolab).
 const GROUP_COLORS: [&str; 15] = [
@@ -52,6 +66,12 @@ struct Marker {
     priority: u32,
 }
 
+struct PointInfoResult {
+    point_id: i64,
+    info: hoyolab::PointInfo,
+    image: Option<(Vec<u8>, u32, u32)>,
+}
+
 /// Пространственный индекс маркеров: точек ~90 тысяч, и на экран попадает
 /// лишь малая часть. При панорамировании перебираем только окрестность
 /// вьюпорта, а не весь список.
@@ -74,12 +94,12 @@ impl MarkerGrid {
     }
 
     /// Индексы маркеров в прямоугольнике, в порядке приоритета.
-    fn query(&self, x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<u32> {
+    fn query_into(&self, x0: f64, y0: f64, x1: f64, y1: f64, out: &mut Vec<u32>) {
+        out.clear();
         let kx0 = (x0 / GRID_CELL).floor() as i32;
         let kx1 = (x1 / GRID_CELL).floor() as i32;
         let ky0 = (y0 / GRID_CELL).floor() as i32;
         let ky1 = (y1 / GRID_CELL).floor() as i32;
-        let mut out = Vec::new();
         for ky in ky0..=ky1 {
             for kx in kx0..=kx1 {
                 if let Some(bucket) = self.buckets.get(&(kx, ky)) {
@@ -88,7 +108,6 @@ impl MarkerGrid {
             }
         }
         out.sort_unstable();
-        out
     }
 }
 
@@ -111,8 +130,8 @@ pub struct MapController {
 
     tiles: Option<TileService>,
     icons: Option<IconService>,
-    images: HashMap<TileKey, slint::Image>,
-    icon_images: HashMap<i64, slint::Image>,
+    images: LruCache<TileKey, slint::Image>,
+    icon_images: LruCache<i64, slint::Image>,
     empty_icon: slint::Image,
     /// Постоянная модель тайлов: при догрузке картинок обновляем строки точечно.
     tile_model: Option<Rc<VecModel<TileItem>>>,
@@ -120,6 +139,22 @@ pub struct MapController {
     tile_layout: Vec<(TileKey, f32, f32, f32)>,
     /// Для каждой строки модели: картинка уже подставлена.
     tile_filled: Vec<bool>,
+    /// Состояние раскладки тайлов: сдвиг слоя при пане вместо пересборки.
+    tile_snapshot_center: [f64; 2],
+    tile_snapshot_scale: f64,
+
+    /// Постоянная модель маркеров: обновляем строки на месте, без пересоздания.
+    marker_model: Option<Rc<VecModel<MarkerItem>>>,
+    markers_dirty: bool,
+    last_marker_build: Option<Instant>,
+    /// Состояние на момент последней пересборки: для сдвига слоя при пане.
+    marker_snapshot_center: [f64; 2],
+    marker_snapshot_scale: f64,
+    /// Переиспользуемый буфер выборки из пространственного индекса.
+    query_scratch: Vec<u32>,
+    /// Троттлинг пересборок от догрузки иконок.
+    last_icon_rebuild: Option<Instant>,
+    icons_dirty: bool,
 
     // Геометрия карты (пространство маркеров = мировые координаты).
     origin: [f64; 2],
@@ -148,13 +183,24 @@ pub struct MapController {
     label_counts: HashMap<i64, usize>,
     enabled_labels: HashSet<i64>,
     active_group: i64,
+    /// Скрывать отмеченные («собрано») метки.
+    hide_collected: bool,
     /// Идёт офлайн-загрузка: сколько тайлов всего.
     offline_total: Option<usize>,
     /// Отмеченные пользователем метки (id точек).
     collected: HashSet<i64>,
     /// Мировые координаты кластеров (индекс = -(id+1)).
     clusters: Vec<[f64; 2]>,
+    /// Результаты фоновой загрузки описаний меток.
+    point_info: Arc<Mutex<Vec<PointInfoResult>>>,
     search: String,
+    /// Поиск в нижнем регистре (пересчитывается при вводе).
+    search_lower: String,
+    /// Нижний регистр имён меток/групп для быстрого поиска.
+    label_names_lower: HashMap<i64, String>,
+    group_names_lower: HashMap<i64, String>,
+    /// Когда поиск перестанет меняться: отложенная пересборка.
+    search_pending_at: Option<Instant>,
     search_filter: Option<HashSet<i64>>,
 
     visible_markers: usize,
@@ -172,12 +218,22 @@ impl MapController {
             data_rx: Arc::new(Mutex::new(None)),
             tiles: None,
             icons: None,
-            images: HashMap::new(),
-            icon_images: HashMap::new(),
+            images: LruCache::new(TILE_CACHE),
+            icon_images: LruCache::new(ICON_CACHE),
             empty_icon,
             tile_model: None,
+            marker_model: None,
+            markers_dirty: false,
+            last_marker_build: None,
+            marker_snapshot_center: [0.0; 2],
+            marker_snapshot_scale: 0.0,
             tile_layout: Vec::new(),
             tile_filled: Vec::new(),
+            tile_snapshot_center: [0.0; 2],
+            tile_snapshot_scale: 0.0,
+            query_scratch: Vec::new(),
+            last_icon_rebuild: None,
+            icons_dirty: false,
             origin: [0.0; 2],
             total: [0.0; 2],
             tile_min_zoom: -4,
@@ -200,10 +256,16 @@ impl MapController {
             label_counts: HashMap::new(),
             enabled_labels: HashSet::new(),
             active_group: 0,
+            hide_collected: false,
             offline_total: None,
             collected: load_collected(),
             clusters: Vec::new(),
+            point_info: Arc::new(Mutex::new(Vec::new())),
             search: String::new(),
+            search_lower: String::new(),
+            label_names_lower: HashMap::new(),
+            group_names_lower: HashMap::new(),
+            search_pending_at: None,
             search_filter: None,
             visible_markers: 0,
             last_status: String::new(),
@@ -226,6 +288,23 @@ impl MapController {
             self.step_anim();
         }
 
+        // Отложенный поиск: применяем, когда пользователь перестал печатать.
+        if let Some(at) = self.search_pending_at {
+            if at.elapsed() >= SEARCH_DEBOUNCE {
+                self.apply_search();
+            }
+        }
+
+        // Отложенная пересборка маркеров (троттлинг при пане/зуме).
+        if self.markers_dirty
+            && self
+                .last_marker_build
+                .map(|t| t.elapsed() >= Duration::from_millis(33))
+                .unwrap_or(true)
+        {
+            self.rebuild_markers();
+        }
+
         let loaded = { self.data_rx.lock().unwrap().take() };
         if let Some(result) = loaded {
             match result {
@@ -243,35 +322,99 @@ impl MapController {
         }
 
         // Готовые тайлы приходят пачкой: одна пересборка модели на всю пачку.
-        if let Some(tiles) = &self.tiles {
-            let results = tiles.drain_results();
-            if !results.is_empty() {
-                for r in results {
-                    let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-                        &r.rgba,
-                        r.width,
-                        r.height,
-                    );
-                    self.images.insert(r.key, slint::Image::from_rgba8(buffer));
-                }
-                self.rebuild_tiles();
+        let tile_results = self
+            .tiles
+            .as_ref()
+            .map(|tiles| tiles.drain_results())
+            .unwrap_or_default();
+        if !tile_results.is_empty() {
+            let mut evicted = Vec::new();
+            for r in tile_results {
+                let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                    &r.rgba,
+                    r.width,
+                    r.height,
+                );
+                evicted.extend(self.images.insert(r.key, slint::Image::from_rgba8(buffer)));
             }
+            // Вытесненные тайлы можно запросить заново, если понадобятся.
+            if let Some(tiles) = &self.tiles {
+                for key in evicted {
+                    tiles.release(key);
+                }
+            }
+            self.rebuild_tiles();
         }
 
-        if let Some(icons) = &self.icons {
-            let results = icons.drain_results();
-            if !results.is_empty() {
-                for r in results {
-                    let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-                        &r.rgba,
-                        r.width,
-                        r.height,
-                    );
+        // Иконки: вставляем в кэш сразу, а модели пересобираем не чаще 10 раз в секунду.
+        let icon_results = self
+            .icons
+            .as_ref()
+            .map(|icons| icons.drain_results())
+            .unwrap_or_default();
+        let icons_arrived = !icon_results.is_empty();
+        if icons_arrived {
+            let mut evicted = Vec::new();
+            for r in icon_results {
+                let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                    &r.rgba,
+                    r.width,
+                    r.height,
+                );
+                evicted.extend(
                     self.icon_images
-                        .insert(r.label_id, slint::Image::from_rgba8(buffer));
+                        .insert(r.label_id, slint::Image::from_rgba8(buffer)),
+                );
+            }
+            if let Some(icons) = &self.icons {
+                for label_id in evicted {
+                    icons.release(label_id);
                 }
-                self.rebuild_markers();
-                self.rebuild_layer_groups();
+            }
+        }
+        let icon_rebuild_due = self
+            .last_icon_rebuild
+            .map(|t| t.elapsed() >= ICON_REBUILD_INTERVAL)
+            .unwrap_or(true);
+        if (icons_arrived || self.icons_dirty) && icon_rebuild_due {
+            self.icons_dirty = false;
+            self.last_icon_rebuild = Some(Instant::now());
+            self.rebuild_markers();
+            self.rebuild_layer_groups();
+        } else if icons_arrived {
+            self.icons_dirty = true;
+        }
+
+        // Описания и картинки меток, догруженные с сайта.
+        let info_results = { std::mem::take(&mut *self.point_info.lock().unwrap()) };
+        if !info_results.is_empty() {
+            if let Some(ui) = self.ui.upgrade() {
+                let api = ui.global::<MapApi>();
+                let mut popup = api.get_popup();
+                let mut updated = false;
+                for r in info_results {
+                    if popup.visible && popup.marker_id == r.point_id as i32 {
+                        popup.description = SharedString::from(r.info.content);
+                        if let Some((rgba, w, h)) = r.image {
+                            let buffer =
+                                slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                                    &rgba, w, h,
+                                );
+                            popup.image = slint::Image::from_rgba8(buffer);
+                            popup.has_image = true;
+                        }
+                        if !r.info.author.is_empty() {
+                            popup.details = SharedString::from(format!(
+                                "{} · {}",
+                                popup.details, r.info.author
+                            ));
+                        }
+                        updated = true;
+                    }
+                }
+                if updated {
+                    api.set_popup(popup);
+                }
             }
         }
 
@@ -327,7 +470,7 @@ impl MapController {
                 (id, hex_color(hex))
             })
             .collect();
-        self.enabled_labels = self.label_group.keys().copied().collect();
+        self.enabled_labels = HashSet::new(); // по умолчанию все метки выключены
         self.active_group = self
             .group_order
             .iter()
@@ -427,6 +570,17 @@ impl MapController {
                 (id, SharedString::from(name.as_str()))
             })
             .collect();
+        // Нижний регистр — для поиска без повторной нормализации на каждый запрос.
+        self.label_names_lower = self
+            .label_names
+            .iter()
+            .map(|(&id, names)| (id, (if ru { &names.0 } else { &names.1 }).to_lowercase()))
+            .collect();
+        self.group_names_lower = self
+            .group_names
+            .iter()
+            .map(|(&id, names)| (id, (if ru { &names.0 } else { &names.1 }).to_lowercase()))
+            .collect();
     }
 
     fn build_markers(&mut self, points: &[ApiPoint]) {
@@ -490,14 +644,11 @@ impl MapController {
             let Some(children) = self.group_children.get(&gid) else {
                 continue;
             };
-            let group_name = name_of(&self.group_names, gid, self.ru);
-            let group_match = self.matches_query(&group_name);
+            let group_match = self.group_matches(gid);
             let matching: Vec<i64> = children
                 .iter()
                 .copied()
-                .filter(|cid| {
-                    group_match || self.matches_query(&name_of(&self.label_names, *cid, self.ru))
-                })
+                .filter(|cid| group_match || self.label_matches(*cid))
                 .collect();
             if searching && !group_match && matching.is_empty() {
                 continue;
@@ -543,18 +694,30 @@ impl MapController {
                 id: g.id as i32,
                 name: SharedString::from(name_of(&self.group_names, g.id, self.ru)),
                 count: SharedString::from(format_count(count)),
+                enabled_count: SharedString::from(format!(
+                    "{}/{}",
+                    enabled_count,
+                    children.len()
+                )),
                 enabled: enabled_count == children.len() && !children.is_empty(),
                 partial: enabled_count > 0 && enabled_count < children.len(),
                 icon,
                 has_icon,
+                color: self
+                    .group_colors
+                    .get(&g.id)
+                    .copied()
+                    .unwrap_or(Color::from_rgb_u8(211, 188, 142)),
                 types: ModelRc::new(VecModel::default()),
             });
         }
 
         // Содержимое активной вкладки.
         let mut active_types = Vec::new();
+        let mut active_markers = 0usize;
         if let Some(vg) = visible.iter().find(|g| g.id == self.active_group) {
             for cid in &vg.matching {
+                active_markers += self.label_counts.get(cid).copied().unwrap_or(0);
                 let icon = self.icon_images.get(cid).cloned();
                 if icon.is_none() {
                     if let (Some(icons), Some(url)) = (&self.icons, self.label_icons.get(cid)) {
@@ -568,19 +731,51 @@ impl MapController {
                         self.label_counts.get(cid).copied().unwrap_or(0),
                     )),
                     icon: icon.unwrap_or_else(|| self.empty_icon.clone()),
-                    has_icon: self.icon_images.contains_key(cid),
+                    has_icon: self.icon_images.contains(cid),
                     enabled: self.enabled_labels.contains(cid),
                 });
             }
         }
 
         let active_name = name_of(&self.group_names, self.active_group, self.ru);
+        let active_enabled = active_types.iter().filter(|t| t.enabled).count();
+        let active_total = active_types.len();
+        let active_state = if active_total == 0 || active_enabled == 0 {
+            0
+        } else if active_enabled == active_total {
+            2
+        } else {
+            1
+        };
+        let active_progress = if active_total > 0 {
+            active_enabled as f32 / active_total as f32
+        } else {
+            0.0
+        };
+        let active_details = if self.ru {
+            format!(
+                "{active_enabled} из {active_total} типов · {} {}",
+                format_count(active_markers),
+                plural_ru(active_markers, "метка", "метки", "меток")
+            )
+        } else {
+            format!(
+                "{active_enabled} of {active_total} types · {} markers",
+                format_count(active_markers)
+            )
+        };
         if let Some(ui) = self.ui.upgrade() {
             let api = ui.global::<MapApi>();
             api.set_layer_groups(ModelRc::new(VecModel::from(tabs)));
             api.set_active_types(ModelRc::new(VecModel::from(active_types)));
             api.set_active_group_name(SharedString::from(active_name));
             api.set_active_group(self.active_group as i32);
+            api.set_active_group_state(active_state);
+            api.set_active_group_progress(active_progress);
+            api.set_active_group_details(SharedString::from(active_details));
+            api.set_active_group_summary(SharedString::from(format!(
+                "{active_enabled}/{active_total}"
+            )));
         }
     }
 
@@ -613,7 +808,11 @@ impl MapController {
         let top = self.center[1] - vh / 2.0 / scale - margin;
         let bottom = self.center[1] + vh / 2.0 / scale + margin;
 
-        for index in self.grid.query(left, top, right, bottom) {
+        let mut scratch = std::mem::take(&mut self.query_scratch);
+        self.grid
+            .query_into(left, top, right, bottom, &mut scratch);
+
+        for &index in &scratch {
             let m = &self.markers[index as usize];
             if !self.enabled_labels.contains(&m.label_id) {
                 continue;
@@ -622,6 +821,9 @@ impl MapController {
                 if !filter.contains(&m.label_id) {
                     continue;
                 }
+            }
+            if self.hide_collected && self.collected.contains(&m.id) {
+                continue;
             }
             let sx = (m.x - self.center[0]) * scale + vw / 2.0;
             let sy = (m.y - self.center[1]) * scale + vh / 2.0;
@@ -645,6 +847,7 @@ impl MapController {
                 }
             }
         }
+        self.query_scratch = scratch;
 
         let mut items = Vec::new();
         let mut clusters: Vec<[f64; 2]> = Vec::new();
@@ -670,9 +873,9 @@ impl MapController {
                     .unwrap_or_default();
                 items.push(MarkerItem {
                     id: bucket.id as i32,
-                    x: bucket.sx as f32,
-                    y: bucket.sy as f32,
-                    size: icon_size,
+                    x: bucket.sx.round() as f32,
+                    y: bucket.sy.round() as f32,
+                    size: icon_size.round(),
                     color: self
                         .group_colors
                         .get(&group)
@@ -703,9 +906,9 @@ impl MapController {
                 };
                 items.push(MarkerItem {
                     id: -(index as i32) - 1,
-                    x: bucket.sx as f32,
-                    y: bucket.sy as f32,
-                    size,
+                    x: bucket.sx.round() as f32,
+                    y: bucket.sy.round() as f32,
+                    size: size.round(),
                     color: hex_color("#d3bc8e"),
                     icon: self.empty_icon.clone(),
                     has_icon: false,
@@ -727,12 +930,110 @@ impl MapController {
 
         self.clusters = clusters;
         self.visible_markers = items.len();
+        self.last_marker_build = Some(Instant::now());
+        self.markers_dirty = false;
         if let Some(ui) = self.ui.upgrade() {
             let api = ui.global::<MapApi>();
-            api.set_markers(ModelRc::new(VecModel::from(items)));
+            match self.marker_model.clone() {
+                // Модель уже в UI: меняем строки на месте (без пересоздания элементов).
+                Some(model) if model.row_count() == items.len() => {
+                    for (row, item) in items.into_iter().enumerate() {
+                        model.set_row_data(row, item);
+                    }
+                }
+                Some(model) => model.set_vec(items),
+                None => {
+                    let model = Rc::new(VecModel::from(items));
+                    api.set_markers(ModelRc::new(model.clone()));
+                    self.marker_model = Some(model);
+                }
+            }
             api.set_marker_revision(api.get_marker_revision().wrapping_add(1));
         }
+        self.marker_snapshot_center = self.center;
+        self.marker_snapshot_scale = 2f64.powf(self.zoom);
+        self.set_marker_offset(0.0, 0.0);
         self.update_status();
+    }
+
+    fn set_marker_offset(&self, x: f64, y: f64) {
+        if let Some(ui) = self.ui.upgrade() {
+            let api = ui.global::<MapApi>();
+            api.set_marker_offset_x(x as f32);
+            api.set_marker_offset_y(y as f32);
+        }
+    }
+
+    /// Сдвигает готовый слой маркеров за курсором (дёшево), пересобирая модель
+    /// только когда сдвиг стал слишком большим или изменился масштаб.
+    fn apply_marker_offset(&mut self) {
+        let scale = 2f64.powf(self.zoom);
+        if (scale - self.marker_snapshot_scale).abs() > 1e-6 {
+            self.rebuild_markers();
+            return;
+        }
+        let ox = (self.marker_snapshot_center[0] - self.center[0]) * scale;
+        let oy = (self.marker_snapshot_center[1] - self.center[1]) * scale;
+        if ox.abs() > 24.0 || oy.abs() > 24.0 {
+            self.rebuild_markers();
+        } else {
+            self.set_marker_offset(ox, oy);
+        }
+    }
+
+    /// Пересобирает маркеры не чаще ~30 раз в секунду; иначе откладывает.
+    fn schedule_markers(&mut self) {
+        let due = self
+            .last_marker_build
+            .map(|t| t.elapsed() >= Duration::from_millis(33))
+            .unwrap_or(true);
+        if due {
+            self.rebuild_markers();
+        } else {
+            self.markers_dirty = true;
+        }
+    }
+
+    fn push_tile_level(
+        &self,
+        layout: &mut Vec<(TileKey, f32, f32, f32)>,
+        z_level: i32,
+        left: f64,
+        right: f64,
+        top: f64,
+        bottom: f64,
+        vw: f64,
+        vh: f64,
+        scale: f64,
+    ) {
+        let level_scale = 2f64.powi(z_level);
+        let world_per_tile = 256.0 / level_scale;
+        let tiles_x = (self.total[0] * level_scale / 256.0).ceil() as i32;
+        let tiles_y = (self.total[1] * level_scale / 256.0).ceil() as i32;
+
+        let tx0 = ((left + self.origin[0]) / world_per_tile).floor() as i32;
+        let tx1 = ((right + self.origin[0]) / world_per_tile).floor() as i32;
+        let ty0 = ((top + self.origin[1]) / world_per_tile).floor() as i32;
+        let ty1 = ((bottom + self.origin[1]) / world_per_tile).floor() as i32;
+
+        let screen_tile = (256.0 * 2f64.powf(self.zoom - z_level as f64)) as f32;
+
+        for ty in ty0.max(0)..=ty1.min(tiles_y - 1) {
+            for tx in tx0.max(0)..=tx1.min(tiles_x - 1) {
+                let key = TileKey { z: z_level, x: tx, y: ty };
+                let world_x = tx as f64 * world_per_tile - self.origin[0];
+                let world_y = ty as f64 * world_per_tile - self.origin[1];
+                let sx = ((world_x - self.center[0]) * scale + vw / 2.0) as f32;
+                let sy = ((world_y - self.center[1]) * scale + vh / 2.0) as f32;
+
+                if !self.images.contains(&key) {
+                    if let Some(tiles) = &self.tiles {
+                        tiles.request(key);
+                    }
+                }
+                layout.push((key, sx, sy, screen_tile));
+            }
+        }
     }
 
     fn rebuild_tiles(&mut self) {
@@ -746,41 +1047,33 @@ impl MapController {
             .zoom
             .floor()
             .clamp(self.tile_min_zoom as f64, self.tile_max_zoom as f64) as i32;
-        let level_scale = 2f64.powi(z);
-        let world_per_tile = 256.0 / level_scale;
-        let tiles_x = (self.total[0] * level_scale / 256.0).ceil() as i32;
-        let tiles_y = (self.total[1] * level_scale / 256.0).ceil() as i32;
 
         let half_w = (vw / 2.0) / scale;
         let half_h = (vh / 2.0) / scale;
-        let left = self.center[0] - half_w;
-        let right = self.center[0] + half_w;
-        let top = self.center[1] - half_h;
-        let bottom = self.center[1] + half_h;
+        // Запас по краям: панорамирование в пределах TILE_OFFSET_LIMIT не
+        // оставляет пустых полос, пока слой сдвигается без пересборки.
+        let margin = TILE_MARGIN / scale;
+        let left = self.center[0] - half_w - margin;
+        let right = self.center[0] + half_w + margin;
+        let top = self.center[1] - half_h - margin;
+        let bottom = self.center[1] + half_h + margin;
 
-        let tx0 = ((left + self.origin[0]) / world_per_tile).floor() as i32;
-        let tx1 = ((right + self.origin[0]) / world_per_tile).floor() as i32;
-        let ty0 = ((top + self.origin[1]) / world_per_tile).floor() as i32;
-        let ty1 = ((bottom + self.origin[1]) / world_per_tile).floor() as i32;
-
-        let screen_tile = (256.0 * 2f64.powf(self.zoom - z as f64)) as f32;
         let mut layout: Vec<(TileKey, f32, f32, f32)> = Vec::new();
-
-        for ty in ty0.max(0)..=ty1.min(tiles_y - 1) {
-            for tx in tx0.max(0)..=tx1.min(tiles_x - 1) {
-                let key = TileKey { z, x: tx, y: ty };
-                let world_x = tx as f64 * world_per_tile - self.origin[0];
-                let world_y = ty as f64 * world_per_tile - self.origin[1];
-                let sx = ((world_x - self.center[0]) * scale + vw / 2.0) as f32;
-                let sy = ((world_y - self.center[1]) * scale + vh / 2.0) as f32;
-
-                if !self.images.contains_key(&key) {
-                    if let Some(tiles) = &self.tiles {
-                        tiles.request(key);
-                    }
-                }
-                layout.push((key, sx, sy, screen_tile));
-            }
+        // Подложка из самого грубого уровня: под детальными тайлами всегда
+        // есть карта, поэтому нет чёрных дыр.
+        self.push_tile_level(
+            &mut layout,
+            self.tile_min_zoom,
+            left,
+            right,
+            top,
+            bottom,
+            vw,
+            vh,
+            scale,
+        );
+        if z != self.tile_min_zoom {
+            self.push_tile_level(&mut layout, z, left, right, top, bottom, vw, vh, scale);
         }
 
         // Раскладка не изменилась (просто догрузились тайлы) — обновляем
@@ -850,6 +1143,35 @@ impl MapController {
                 }
             }
         }
+        // Раскладка построена вокруг текущего центра: сдвиг слоя начинаем с нуля.
+        self.tile_snapshot_center = self.center;
+        self.tile_snapshot_scale = scale;
+        self.set_tile_offset(0.0, 0.0);
+    }
+
+    fn set_tile_offset(&self, x: f64, y: f64) {
+        if let Some(ui) = self.ui.upgrade() {
+            let api = ui.global::<MapApi>();
+            api.set_tile_offset_x(x as f32);
+            api.set_tile_offset_y(y as f32);
+        }
+    }
+
+    /// Сдвигает готовый слой тайлов за курсором (дёшево), пересобирая модель
+    /// только когда сдвиг стал слишком большим или изменился масштаб.
+    fn apply_tile_offset(&mut self) {
+        let scale = 2f64.powf(self.zoom);
+        if (scale - self.tile_snapshot_scale).abs() > 1e-6 {
+            self.rebuild_tiles();
+            return;
+        }
+        let ox = (self.tile_snapshot_center[0] - self.center[0]) * scale;
+        let oy = (self.tile_snapshot_center[1] - self.center[1]) * scale;
+        if ox.abs() > TILE_OFFSET_LIMIT || oy.abs() > TILE_OFFSET_LIMIT {
+            self.rebuild_tiles();
+        } else {
+            self.set_tile_offset(ox, oy);
+        }
     }
 
     // ── Взаимодействие ──────────────────────────────────────────────────
@@ -864,8 +1186,8 @@ impl MapController {
         self.center[0] -= dx / scale;
         self.center[1] -= dy / scale;
         self.clamp_center();
-        self.rebuild_tiles();
-        self.rebuild_markers();
+        self.apply_tile_offset();
+        self.apply_marker_offset();
     }
 
     pub fn zoom_at(&mut self, delta: f64, fx: f64, fy: f64) {
@@ -948,7 +1270,7 @@ impl MapController {
         self.clamp_center();
         self.push_zoom();
         self.rebuild_tiles();
-        self.rebuild_markers();
+        self.schedule_markers();
     }
 
     pub fn marker_clicked(&mut self, id: i32) {
@@ -983,7 +1305,7 @@ impl MapController {
             .get(&m.label_id)
             .cloned()
             .unwrap_or_else(|| self.empty_icon.clone());
-        let has_icon = self.icon_images.contains_key(&m.label_id);
+        let has_icon = self.icon_images.contains(&m.label_id);
 
         if let Some(ui) = self.ui.upgrade() {
             ui.global::<MapApi>().set_popup(PopupInfo {
@@ -993,11 +1315,33 @@ impl MapController {
                 anchor_y: sy as f32,
                 name: SharedString::from(name),
                 details: SharedString::from(details),
+                description: SharedString::default(),
                 icon,
                 has_icon,
+                image: self.empty_icon.clone(),
+                has_image: false,
                 collected,
             });
         }
+
+        // Подтягиваем описание и картинку метки с сайта в фоне.
+        let queue = self.point_info.clone();
+        let lang = if self.ru { "ru-ru" } else { "en-us" }.to_string();
+        let point_id = m.id;
+        thread::spawn(move || {
+            if let Ok(info) = hoyolab::fetch_point_info(point_id, &lang) {
+                let image = if info.img.is_empty() {
+                    None
+                } else {
+                    hoyolab::fetch_image_rgba(&info.img).ok()
+                };
+                queue.lock().unwrap().push(PointInfoResult {
+                    point_id,
+                    info,
+                    image,
+                });
+            }
+        });
     }
 
     /// Центрировать карту на метке и приблизиться к ней.
@@ -1098,6 +1442,15 @@ impl MapController {
         self.rebuild_layer_groups();
     }
 
+    /// Включить/выключить скрытие отмеченных меток.
+    pub fn toggle_hide_collected(&mut self) {
+        self.hide_collected = !self.hide_collected;
+        if let Some(ui) = self.ui.upgrade() {
+            ui.global::<MapApi>().set_hide_collected(self.hide_collected);
+        }
+        self.rebuild_markers();
+    }
+
     pub fn toggle_group_enabled(&mut self, id: i32) {
         let id = id as i64;
         if let Some(children) = self.group_children.get(&id).cloned() {
@@ -1126,8 +1479,10 @@ impl MapController {
     }
 
     pub fn reset_filters(&mut self) {
-        self.enabled_labels = self.label_group.keys().copied().collect();
+        self.enabled_labels = HashSet::new(); // по умолчанию все метки выключены
         self.search.clear();
+        self.search_lower.clear();
+        self.search_pending_at = None;
         self.search_filter = None;
         if let Some(ui) = self.ui.upgrade() {
             ui.global::<MapApi>()
@@ -1138,18 +1493,47 @@ impl MapController {
     }
 
     pub fn search(&mut self, text: String) {
+        // Фильтр применяется после паузы в наборе, а не на каждую букву.
         self.search = text;
-        self.search_filter = if self.search.trim().is_empty() {
+        self.search_lower = self.search.trim().to_lowercase();
+        self.search_pending_at = Some(Instant::now());
+    }
+
+    /// Вставить в поиск текст из системного буфера обмена.
+    pub fn paste_search(&mut self) {
+        let Ok(mut clipboard) = arboard::Clipboard::new() else {
+            return;
+        };
+        let Ok(text) = clipboard.get_text() else {
+            return;
+        };
+        // Поиск однострочный: переносы строк заменяем пробелами.
+        let text: String = text
+            .replace(['\r', '\n', '\t'], " ")
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            return;
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            ui.global::<MapApi>()
+                .set_search_text(SharedString::from(text.as_str()));
+        }
+        self.search(text);
+        self.apply_search();
+    }
+
+    /// Применить текущий поисковый запрос к меткам и категориям.
+    fn apply_search(&mut self) {
+        self.search_pending_at = None;
+        self.search_filter = if self.search_lower.is_empty() {
             None
         } else {
-            let needle = self.search.to_lowercase();
+            let needle = &self.search_lower;
             let ids: HashSet<i64> = self
-                .label_names
+                .label_names_lower
                 .iter()
-                .filter(|(_, names)| {
-                    let name = if self.ru { &names.0 } else { &names.1 };
-                    name.to_lowercase().contains(&needle)
-                })
+                .filter(|(_, name)| name.contains(needle))
                 .map(|(&id, _)| id)
                 .collect();
             Some(ids)
@@ -1177,16 +1561,71 @@ impl MapController {
         self.close_popup();
         let text = std::mem::take(&mut self.search);
         self.search(text);
+        self.apply_search();
     }
 
     // ── Вспомогательное ─────────────────────────────────────────────────
 
-    fn matches_query(&self, name: &str) -> bool {
-        if self.search.trim().is_empty() {
-            return true;
+    /// Применить язык из настроек (без переключения).
+    pub fn set_language(&mut self, ru: bool) {
+        if self.ru != ru {
+            self.ru = ru;
+            self.refresh_names();
+            if self.offline_total.is_none() {
+                self.set_offline_ui(
+                    -1.0,
+                    if ru {
+                        "Скачать офлайн-карту"
+                    } else {
+                        "Download offline map"
+                    },
+                );
+            }
+            self.close_popup();
+            let text = std::mem::take(&mut self.search);
+            self.search(text);
+            self.apply_search();
         }
-        name.to_lowercase()
-            .contains(&self.search.trim().to_lowercase())
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_ru(ru);
+        }
+    }
+
+    /// Перечитать пользовательские метки после входа или смены профиля.
+    pub fn reload_account_data(&mut self) {
+        self.collected = load_collected();
+        self.close_popup();
+        self.rebuild_markers();
+    }
+
+    pub fn collected_ids(&self) -> HashSet<i64> {
+        self.collected.clone()
+    }
+
+    /// Заменить отмеченные метки (после синхронизации с HoYoLAB).
+    pub fn set_collected_from_sync(&mut self, collected: HashSet<i64>) {
+        self.collected = collected;
+        save_collected(&self.collected);
+        self.close_popup();
+        self.rebuild_markers();
+    }
+
+    fn group_matches(&self, id: i64) -> bool {
+        self.search_lower.is_empty()
+            || self
+                .group_names_lower
+                .get(&id)
+                .map(|name| name.contains(&self.search_lower))
+                .unwrap_or(false)
+    }
+
+    fn label_matches(&self, id: i64) -> bool {
+        self.search_lower.is_empty()
+            || self
+                .label_names_lower
+                .get(&id)
+                .map(|name| name.contains(&self.search_lower))
+                .unwrap_or(false)
     }
 
     fn viewport_pair(&self) -> (f64, f64) {
@@ -1276,8 +1715,26 @@ fn format_count(n: usize) -> String {
     out
 }
 
+/// Русская форма слова для числа: 1 метка, 2 метки, 5 меток.
+fn plural_ru(
+    n: usize,
+    one: &'static str,
+    few: &'static str,
+    many: &'static str,
+) -> &'static str {
+    let n10 = n % 10;
+    let n100 = n % 100;
+    if n10 == 1 && n100 != 11 {
+        one
+    } else if (2..=4).contains(&n10) && !(12..=14).contains(&n100) {
+        few
+    } else {
+        many
+    }
+}
+
 fn collected_path() -> std::path::PathBuf {
-    hoyolab::cache_dir().join("collected.json")
+    crate::account::user_data_dir().join("collected.json")
 }
 
 fn load_collected() -> HashSet<i64> {
@@ -1291,6 +1748,9 @@ fn load_collected() -> HashSet<i64> {
 fn save_collected(collected: &HashSet<i64>) {
     let ids: Vec<i64> = collected.iter().copied().collect();
     if let Ok(bytes) = serde_json::to_vec(&ids) {
-        let _ = fs::write(collected_path(), bytes);
+        if fs::write(collected_path(), bytes).is_ok() {
+            // Автоматическая резервная копия (с троттлингом).
+            let _ = crate::backup::auto_backup();
+        }
     }
 }

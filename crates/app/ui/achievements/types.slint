@@ -13,8 +13,9 @@ export struct AchievementItem {
     name: string,
     description: string,
     primo: string,
-    /// 1..3 звезды примогемной награды текущего этапа.
-    tier: int,
+    /// Число стадий и сколько уже пройдено (звёзды).
+    stages-total: int,
+    stages-done: int,
     /// «2/3» для многоэтапных достижений, иначе пусто.
     progress: string,
     done: bool,
@@ -51,11 +52,13 @@ export global AchievementsApi {
     in-out property <string> detail-name: "";
     in-out property <string> detail-category: "";
     in-out property <string> detail-summary: "";
+    in-out property <float> detail-progress: 0;
     in-out property <[AchievementStageItem]> detail-stages: [];
 
     callback select-category(id: int);
     callback toggle-done(id: int);
     callback search-changed(text: string);
+    callback paste-search();
     callback set-filter(mode: int);
     callback cv-start();
     callback cv-stop();
