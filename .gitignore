@@ -1,0 +1,16 @@
+# Rust / сборка
+/target
+**/*.rs.bk
+*.pdb
+
+# Офлайн-ассеты карты: скачиваются заново командой
+# cargo run --example offline_assets (254 МБ, в git не храним)
+/data/offline/
+
+# ОС и редакторы
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp

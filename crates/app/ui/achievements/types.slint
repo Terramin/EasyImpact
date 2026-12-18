@@ -1,0 +1,69 @@
+// Типы и API страницы достижений.
+
+export struct AchievementCategory {
+    id: int,
+    name: string,
+    done: int,
+    total: int,
+    percent: float,
+}
+
+export struct AchievementItem {
+    id: int,
+    name: string,
+    description: string,
+    primo: string,
+    /// 1..3 звезды примогемной награды текущего этапа.
+    tier: int,
+    /// «2/3» для многоэтапных достижений, иначе пусто.
+    progress: string,
+    done: bool,
+    partial: bool,
+    /// Название категории (для глобального поиска).
+    category: string,
+}
+
+export struct AchievementStageItem {
+    id: int,
+    desc: string,
+    primo: int,
+    tier: int,
+    done: bool,
+}
+
+export global AchievementsApi {
+    in-out property <[AchievementCategory]> categories;
+    in-out property <[AchievementItem]> items;
+    in-out property <int> active-category: 0;
+    in-out property <string> category-name: "";
+    in-out property <string> summary: "";
+    in-out property <float> overall-progress: 0;
+    in-out property <string> search-text: "";
+    in-out property <bool> searching: false;
+    in-out property <int> filter-mode: 0;
+    in-out property <string> cv-status: "";
+    in-out property <float> cv-progress: 0;
+    in-out property <bool> cv-running: false;
+    in-out property <bool> cv-open: false;
+
+    // Карточка достижения.
+    in-out property <bool> detail-open: false;
+    in-out property <string> detail-name: "";
+    in-out property <string> detail-category: "";
+    in-out property <string> detail-summary: "";
+    in-out property <[AchievementStageItem]> detail-stages: [];
+
+    callback select-category(id: int);
+    callback toggle-done(id: int);
+    callback search-changed(text: string);
+    callback set-filter(mode: int);
+    callback cv-start();
+    callback cv-stop();
+    callback start-capture(kind: int);
+    callback scan-folder();
+    callback toggle-cv-panel();
+    callback toggle-language();
+    callback open-detail(id: int);
+    callback close-detail();
+    callback toggle-stage(stage-id: int);
+}

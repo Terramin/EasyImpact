@@ -1,0 +1,100 @@
+// Общие типы и API карты, доступное из Rust.
+
+export struct TileItem {
+    x: length,
+    y: length,
+    size: length,
+    source: image,
+}
+
+export struct MarkerItem {
+    id: int,
+    x: length,
+    y: length,
+    size: length,
+    color: color,
+    icon: image,
+    has-icon: bool,
+    /// Сгруппированная метка (несколько точек в одной области экрана).
+    cluster: bool,
+    count: string,
+    collected: bool,
+    /// Подпись для подсказки при наведении (категория или «N меток»).
+    name: string,
+    /// Размер шрифта числа в кластерном бейдже (подбирается по величине числа).
+    badge-font: length,
+}
+
+// Данные всплывающей карточки метки.
+export struct PopupInfo {
+    visible: bool,
+    marker-id: int,
+    anchor-x: length,
+    anchor-y: length,
+    name: string,
+    details: string,
+    icon: image,
+    has-icon: bool,
+    collected: bool,
+}
+
+// Конкретная метка (например «Телепорт» или «Сундук обычный»).
+export struct MarkerType {
+    id: int,
+    name: string,
+    count: string,
+    icon: image,
+    has-icon: bool,
+    enabled: bool,
+}
+
+// Верхнеуровневая группа меток (например «Точки телепорта», «Сундуки»).
+export struct LayerGroup {
+    id: int,
+    name: string,
+    count: string,
+    enabled: bool,
+    partial: bool,
+    /// Иконка первой метки группы (как на официальной карте).
+    icon: image,
+    has-icon: bool,
+    types: [MarkerType],
+}
+
+export global MapApi {
+    in-out property <[TileItem]> tiles;
+    in-out property <[MarkerItem]> markers;
+    in-out property <[LayerGroup]> layer-groups;
+    in-out property <int> active-group: 0;
+    in-out property <[MarkerType]> active-types;
+    in-out property <string> active-group-name: "";
+    in-out property <PopupInfo> popup;
+    in-out property <bool> loading: true;
+    in-out property <string> status-text: "";
+    in-out property <string> search-text: "";
+    in-out property <string> offline-text: "";
+    /// -1 = не качается, иначе 0..1
+    in-out property <float> offline-progress: -1;
+    in-out property <float> zoom-level: -2.5;
+    in-out property <float> min-zoom: -5;
+    in-out property <float> max-zoom: 1;
+    /// Увеличивается при каждой пересборке модели маркеров.
+    in-out property <int> marker-revision: 0;
+
+    callback pan(dx: length, dy: length);
+    callback zoom-at(delta: float, fx: length, fy: length);
+    callback zoom-by(delta: float);
+    callback reset-view();
+    callback search-changed(text: string);
+    callback toggle-language();
+    callback select-group(id: int);
+    callback toggle-group-enabled(id: int);
+    callback toggle-type(id: int);
+    callback reset-filters();
+    callback marker-clicked(id: int);
+    callback map-clicked();
+    callback close-popup();
+    callback toggle-collected(id: int);
+    callback center-marker(id: int);
+    callback toggle-offline-download();
+}

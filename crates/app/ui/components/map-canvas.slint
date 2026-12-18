@@ -1,0 +1,209 @@
+import { Theme } from "../theme.slint";
+import { MapApi } from "../map/types.slint";
+
+// Полотно карты: тайлы, маркеры, панорамирование и зум.
+export component MapCanvas inherits Rectangle {
+    clip: true;
+    background: Theme.map-bg;
+
+    property <length> last-x: 0px;
+    property <length> last-y: 0px;
+
+    // Подсказка при наведении: одна на всю карту, рисуется поверх маркеров.
+    property <int> hover-id: -1;
+    property <string> hover-text: "";
+    property <length> hover-x: 0px;
+    property <length> hover-y: 0px;
+
+    callback marker-hovered(id: int, text: string, x: length, y: length);
+    callback marker-unhovered(id: int);
+
+    marker-hovered(id, text, x, y) => {
+        self.hover-id = id;
+        self.hover-text = text;
+        self.hover-x = x;
+        self.hover-y = y;
+    }
+    marker-unhovered(id) => {
+        if (self.hover-id == id) {
+            self.hover-id = -1;
+            self.hover-text = "";
+        }
+    }
+
+    // После пересборки модели старая подсказка может «зависнуть».
+    property <int> marker-revision: MapApi.marker-revision;
+    changed marker-revision => {
+        self.hover-id = -1;
+        self.hover-text = "";
+    }
+
+    map-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        KeyBinding { keys: @keys(Plus); activated => { MapApi.zoom-by(0.5); } }
+        KeyBinding { keys: @keys(HyphenMinus); activated => { MapApi.zoom-by(-0.5); } }
+        KeyBinding { keys: @keys(Digit0); activated => { MapApi.reset-view(); } }
+
+        init => { map-focus.focus(); }
+
+        // Приём событий карты: объявлен до маркеров, чтобы клики по меткам
+        // доставались самим меткам (более поздние элементы выше по z-порядку).
+        ta := TouchArea {
+            mouse-cursor: self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
+
+            moved => {
+                if (self.pressed) {
+                    MapApi.pan(self.mouse-x - root.last-x, self.mouse-y - root.last-y);
+                    // Метка под курсором могла уехать — прячем подсказку.
+                    root.hover-id = -1;
+                    root.hover-text = "";
+                }
+                root.last-x = self.mouse-x;
+                root.last-y = self.mouse-y;
+            }
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    root.last-x = self.mouse-x;
+                    root.last-y = self.mouse-y;
+                    map-focus.focus();
+                }
+            }
+            scroll-event(ev) => {
+                MapApi.zoom-at(ev.delta-y > 0 ? 0.5 : -0.5, self.mouse-x, self.mouse-y);
+                EventResult.accept
+            }
+            double-clicked => {
+                MapApi.zoom-at(1, self.mouse-x, self.mouse-y);
+            }
+            clicked => {
+                MapApi.map-clicked();
+            }
+        }
+
+        // ── Тайлы ──
+        for tile in MapApi.tiles : Image {
+            x: tile.x;
+            y: tile.y;
+            width: tile.size;
+            height: tile.size;
+            source: tile.source;
+            image-fit: fill;
+        }
+
+        // ── Маркеры ──
+        for m in MapApi.markers : Rectangle {
+            x: m.x - m.size / 2;
+            y: m.y - m.size / 2;
+            width: m.size;
+            height: m.size;
+            background: transparent;
+
+            // Внутренняя часть увеличивается при наведении.
+            body := Rectangle {
+                width: marker-ta.has-hover ? parent.width * 1.2 : parent.width;
+                height: marker-ta.has-hover ? parent.height * 1.2 : parent.height;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: transparent;
+
+                animate width, height { duration: 110ms; easing: ease-out; }
+
+                if (m.cluster) : Rectangle {
+                    // Кластер нескольких меток: золотой круг с кремовой обводкой.
+                    width: 100%;
+                    height: 100%;
+                    border-radius: self.width / 2;
+                    background: @linear-gradient(180deg, #ddc391 0%, #bfa066 100%);
+                    border-width: 2px;
+                    border-color: #f5efdf;
+                    drop-shadow-color: #00000066;
+                    drop-shadow-blur: 6px;
+                    drop-shadow-offset-y: 2px;
+
+                    Text {
+                        text: m.count;
+                        color: #2f3540;
+                        font-size: m.badge-font;
+                        font-weight: m.badge-font > 10px ? 800 : 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        width: 100%;
+                        height: 100%;
+                    }
+                }
+
+                if (!m.cluster && m.has-icon) : Image {
+                    // Иконка одиночной метки.
+                    width: 100%;
+                    height: 100%;
+                    source: m.icon;
+                    image-fit: contain;
+                    opacity: m.collected ? 0.35 : 1;
+                }
+
+                if (!m.cluster && !m.has-icon) : Rectangle {
+                    // Точка-заглушка, если у категории нет иконки.
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 9px;
+                    height: 9px;
+                    border-radius: 4.5px;
+                    background: m.color;
+                    border-width: 1.5px;
+                    border-color: #ffffffcc;
+                    opacity: m.collected ? 0.35 : 1;
+                }
+            }
+
+            marker-ta := TouchArea {
+                mouse-cursor: MouseCursor.pointer;
+
+                clicked => {
+                    root.hover-id = -1;
+                    root.hover-text = "";
+                    MapApi.marker-clicked(m.id);
+                }
+
+                changed has-hover => {
+                    if (marker-ta.has-hover) {
+                        root.marker-hovered(m.id, m.name, m.x, m.y - m.size / 2);
+                    } else {
+                        root.marker-unhovered(m.id);
+                    }
+                }
+            }
+        }
+
+        // ── Подсказка при наведении ──
+        Rectangle {
+            visible: root.hover-id >= 0 && root.hover-text != "";
+            width: tip-text.preferred-width + 16px;
+            height: 22px;
+            x: root.hover-x < self.width / 2 + 8px
+                ? 8px
+                : (root.hover-x > root.width - self.width / 2 - 8px
+                    ? root.width - self.width - 8px
+                    : root.hover-x - self.width / 2);
+            y: root.hover-y - self.height - 6px < 8px
+                ? root.hover-y + 6px
+                : root.hover-y - self.height - 6px;
+            border-radius: 6px;
+            background: #1a1e26f2;
+            border-width: 1px;
+            border-color: #d3bc8e80;
+            drop-shadow-color: #00000059;
+            drop-shadow-blur: 8px;
+            drop-shadow-offset-y: 2px;
+
+            tip-text := Text {
+                x: 8px;
+                y: (parent.height - self.height) / 2;
+                text: root.hover-text;
+                color: Theme.text;
+                font-size: 11px;
+            }
+        }
+    }
+}
