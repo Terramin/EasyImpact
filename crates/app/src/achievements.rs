@@ -203,8 +203,10 @@ enum CvEvent {
     Status(String),
     /// Номер обработанного кадра; total = 0, если кадров бесконечно (захват).
     Frame { index: u32, total: u32 },
-    /// Реально выполненное достижение (базовый id), без повторов.
-    Found(i64),
+    /// Реально выполненное достижение (базовый id). `stages` - сколько первых
+    /// этапов пройдено по звёздам на медали; None - отметить следующий
+    /// невыполненный этап (штамп без звёзд или всплывашка).
+    Found { id: i64, stages: Option<u32> },
     Finished { cancelled: bool, frames: u32 },
 }
 
@@ -219,6 +221,22 @@ pub struct FrameScan {
     pub completed: Vec<i64>,
     /// Сколько названий достижений вообще нашлось в тексте кадра.
     pub matched: usize,
+    /// Найденные строки списка (для подсчёта звёзд по картинке).
+    pub rows: Vec<RowMatch>,
+}
+
+/// Сопоставленная строка списка достижений.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowMatch {
+    pub id: i64,
+    /// Позиция строки названия на кадре (область медали слева).
+    pub x: f64,
+    pub y: f64,
+    pub h: f64,
+    /// Выполнено по штампу «Выполнено» справа от строки.
+    pub by_stamp: bool,
+    /// Выполнено по всплывашке «Достижение достигнуто».
+    pub by_toast: bool,
 }
 
 fn is_achievements_header(line: &str) -> bool {
@@ -254,11 +272,11 @@ fn is_completion_stamp(line: &str) -> bool {
 
 /// Вертикальные позиции всплывашек «Достижение достигнуто».
 /// Заголовок может распознаться одной строкой или двумя.
-fn toast_positions(normalized: &[(String, f64, f64)]) -> Vec<f64> {
+fn toast_positions(normalized: &[(String, f64, f64, f64)]) -> Vec<f64> {
     let mut positions: Vec<f64> = normalized
         .iter()
         .filter(|(n, ..)| is_toast(n))
-        .map(|(_, _, y)| *y)
+        .map(|(_, _, y, _)| *y)
         .collect();
 
     let titles: Vec<f64> = normalized
@@ -267,14 +285,14 @@ fn toast_positions(normalized: &[(String, f64, f64)]) -> Vec<f64> {
             !n.chars().any(|c| c.is_ascii_digit())
                 && (n == "достижение" || n == "achievement")
         })
-        .map(|(_, _, y)| *y)
+        .map(|(_, _, y, _)| *y)
         .collect();
     let verbs: Vec<f64> = normalized
         .iter()
         .filter(|(n, ..)| {
             n.contains("достигнуто") || n.contains("unlocked") || n.contains("получено достижение")
         })
-        .map(|(_, _, y)| *y)
+        .map(|(_, _, y, _)| *y)
         .collect();
     for title in titles {
         if verbs.iter().any(|verb| (verb - title).abs() <= 60.0) {
@@ -300,9 +318,9 @@ pub fn analyze_lines(
     names: &[(i64, String)],
     categories: &[String],
 ) -> FrameScan {
-    let normalized: Vec<(String, f64, f64)> = lines
+    let normalized: Vec<(String, f64, f64, f64)> = lines
         .iter()
-        .map(|l| (vision::normalize(&l.text), l.x, l.y))
+        .map(|l| (vision::normalize(&l.text), l.x, l.y, l.h))
         .filter(|(n, ..)| !n.is_empty())
         .collect();
 
@@ -380,10 +398,11 @@ pub fn analyze_lines(
     let stamps: Vec<(f64, f64)> = normalized
         .iter()
         .filter(|(n, ..)| is_completion_stamp(n))
-        .map(|(_, x, y)| (*x, *y))
+        .map(|(_, x, y, _)| (*x, *y))
         .collect();
 
     let mut completed: Vec<i64> = Vec::new();
+    let mut rows: Vec<RowMatch> = Vec::new();
     // Кадр может быть без шапки и категорий, но со штампом/всплывашкой рядом
     // с названием - этого достаточно, чтобы считать его экраном достижений.
     if !recognized && !matches.is_empty() && (!stamps.is_empty() || !toasts.is_empty()) {
@@ -394,7 +413,7 @@ pub fn analyze_lines(
         // штамп и каждое достижение - не больше одного раза.
         let mut links: Vec<(f64, i64, usize)> = Vec::new();
         for (id, index) in &matches {
-            let (_, x, y) = &normalized[*index];
+            let (_, x, y, _) = &normalized[*index];
             for (si, (sx, sy)) in stamps.iter().enumerate() {
                 let dy = (sy - y).abs();
                 if dy <= 56.0 && *sx > *x + 10.0 {
@@ -414,18 +433,27 @@ pub fn analyze_lines(
             completed.push(id);
         }
         for (id, index) in &matches {
-            let (line, _, y) = &normalized[*index];
+            let (line, x, y, h) = &normalized[*index];
             // Штамп мог слипнуться со строкой названия: «Мелодия прошлого Выполнено».
-            if line
+            let merged = line
                 .split(' ')
-                .any(|w| matches!(w, "выполнено" | "получено" | "completed" | "claimed"))
-            {
+                .any(|w| matches!(w, "выполнено" | "получено" | "completed" | "claimed"));
+            if merged {
                 completed.push(*id);
             }
             // Всплывашка «Достижение достигнуто» с названием рядом.
-            if toasts.iter().any(|ty| (ty - y).abs() <= 140.0) {
+            let by_toast = toasts.iter().any(|ty| (ty - y).abs() <= 140.0);
+            if by_toast {
                 completed.push(*id);
             }
+            rows.push(RowMatch {
+                id: *id,
+                x: *x,
+                y: *y,
+                h: *h,
+                by_stamp: used_ids.contains(id) || merged,
+                by_toast,
+            });
         }
     }
     completed.sort_unstable();
@@ -435,6 +463,7 @@ pub fn analyze_lines(
         recognized,
         completed,
         matched: matched_ids.len(),
+        rows,
     }
 }
 
@@ -1206,7 +1235,7 @@ impl AchievementsController {
             .map(|rx| rx.try_iter().collect())
             .unwrap_or_default();
 
-        let mut found: Vec<i64> = Vec::new();
+        let mut found: Vec<(i64, Option<u32>)> = Vec::new();
         let mut frame_update = false;
         let mut finished: Option<(bool, u32)> = None;
         for event in events {
@@ -1217,19 +1246,33 @@ impl AchievementsController {
                     self.cv_total = total;
                     frame_update = true;
                 }
-                CvEvent::Found(id) => found.push(id),
+                CvEvent::Found { id, stages } => found.push((id, stages)),
                 CvEvent::Finished { cancelled, frames } => finished = Some((cancelled, frames)),
             }
         }
 
         let mut changed = false;
-        for base in found {
+        for (base, stages) in found {
             if !self.cv_found.contains(&base) {
                 self.cv_found.push(base);
             }
-            if let Some(stages) = self.base_stages.get(&base) {
-                if mark_next_incomplete(&mut self.done, stages) {
-                    changed = true;
+            if let Some(list) = self.base_stages.get(&base) {
+                match stages {
+                    // По звёздам известно, сколько этапов пройдено: отмечаем
+                    // первые из них (повторный скан ничего не сдвигает).
+                    Some(count) => {
+                        for stage in list.iter().take(count as usize) {
+                            if self.done.insert(*stage) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    // Точное число неизвестно - отмечаем следующий этап.
+                    None => {
+                        if mark_next_incomplete(&mut self.done, list) {
+                            changed = true;
+                        }
+                    }
                 }
             }
         }
@@ -1395,7 +1438,7 @@ fn capture_worker(
         }
     };
     let mut frames = 0u32;
-    let mut seen: HashSet<i64> = HashSet::new();
+    let mut state = ScanState::default();
     let mut previous: Vec<u8> = Vec::new();
     while !cancel.load(Ordering::SeqCst) {
         let captured = if kind == 0 {
@@ -1421,7 +1464,7 @@ fn capture_worker(
                         &categories,
                         ru,
                         &tx,
-                        &mut seen,
+                        &mut state,
                         &cancel,
                     );
                     if frames == 1 {
@@ -1482,7 +1525,7 @@ fn folder_worker(
     let total = frames.len() as u32;
     let mut done = 0u32;
     let mut cancelled = false;
-    let mut seen: HashSet<i64> = HashSet::new();
+    let mut state = ScanState::default();
 
     for (index, path) in frames.iter().enumerate() {
         if cancel.load(Ordering::SeqCst) {
@@ -1497,11 +1540,8 @@ fn folder_worker(
             Ok(lines) => {
                 let scan = analyze_lines(&lines, &names, &categories);
                 if scan.recognized {
-                    for id in scan.completed {
-                        if seen.insert(id) {
-                            let _ = tx.send(CvEvent::Found(id));
-                        }
-                    }
+                    let image = image::open(path).ok().map(|img| img.to_rgba8());
+                    emit_found(&scan, image.as_ref(), &tx, &mut state);
                 } else {
                     let _ = tx.send(CvEvent::Status(tr(
                         ru,
@@ -1539,6 +1579,85 @@ fn folder_worker(
     });
 }
 
+/// Состояние распознавания за сессию: что уже отмечено и что видно сейчас.
+#[derive(Default)]
+struct ScanState {
+    /// Максимум звёзд (пройденных этапов), замеченный для достижения.
+    stages: HashMap<i64, u32>,
+    /// Достижения, отмеченные по штампу без распознанных звёзд.
+    stamped: HashSet<i64>,
+    /// Всплывашки, видимые в предыдущем кадре: этап отмечается на появление.
+    toasts: HashSet<i64>,
+}
+
+/// Шаг строк списка достижений в пикселях: минимальное расстояние между
+/// строками, если оно близко к оценке по высоте кадра (интерфейс игры
+/// масштабируется с высотой), иначе - сама оценка.
+fn row_pitch(rows: &[RowMatch], image_height: u32) -> f64 {
+    let estimate = image_height as f64 * 0.116;
+    let mut ys: Vec<f64> = rows.iter().map(|r| r.y).collect();
+    ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let min_gap = ys
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .filter(|g| *g > estimate * 0.5)
+        .fold(f64::MAX, f64::min);
+    if min_gap != f64::MAX && (min_gap - estimate).abs() < estimate * 0.4 {
+        min_gap
+    } else {
+        estimate
+    }
+}
+
+/// Разложить разобранный кадр по событиям: звёзды на медали дают число
+/// пройденных этапов, всплывашка - следующий этап, штамп без звёзд - один.
+/// Возвращает (новых событий, незавершённых строк).
+fn emit_found(
+    scan: &FrameScan,
+    image: Option<&image::RgbaImage>,
+    tx: &Sender<CvEvent>,
+    state: &mut ScanState,
+) -> (usize, usize) {
+    let pitch = image
+        .map(|img| row_pitch(&scan.rows, img.height()))
+        .unwrap_or(0.0);
+    let mut fresh: Vec<(i64, Option<u32>)> = Vec::new();
+    let mut in_progress = 0usize;
+    let mut frame_toasts: HashSet<i64> = HashSet::new();
+    for row in &scan.rows {
+        let stars = match image {
+            Some(image) if pitch >= 20.0 => vision::bright_stars(image, row.x, row.y, pitch),
+            _ => 0,
+        };
+        if row.by_toast {
+            frame_toasts.insert(row.id);
+        }
+        if row.by_toast && !state.toasts.contains(&row.id) {
+            // Всплывашка появилась заново: этап только что выполнен.
+            fresh.push((row.id, None));
+        } else if stars > 0 {
+            let entry = state.stages.entry(row.id).or_insert(0);
+            if stars > *entry {
+                *entry = stars;
+                fresh.push((row.id, Some(stars)));
+            }
+        } else if row.by_stamp && state.stamped.insert(row.id) {
+            fresh.push((row.id, None));
+        }
+        // Строка без штампа и всплывашки: достижение ещё не выполнено
+        // (возможно, частично - тогда звёзды уже отметили этапы).
+        if !row.by_stamp && !row.by_toast {
+            in_progress += 1;
+        }
+    }
+    state.toasts = frame_toasts;
+    let count = fresh.len();
+    for (id, stages) in fresh {
+        let _ = tx.send(CvEvent::Found { id, stages });
+    }
+    (count, in_progress)
+}
+
 fn process_frame(
     ocr: &vision::Ocr,
     image: &image::RgbaImage,
@@ -1546,7 +1665,7 @@ fn process_frame(
     categories: &[String],
     ru: bool,
     tx: &Sender<CvEvent>,
-    seen: &mut HashSet<i64>,
+    state: &mut ScanState,
     cancel: &AtomicBool,
 ) {
     if cancel.load(Ordering::SeqCst) {
@@ -1574,21 +1693,21 @@ fn process_frame(
         )));
         return;
     }
-    let fresh: Vec<i64> = scan
-        .completed
-        .into_iter()
-        .filter(|id| seen.insert(*id))
-        .collect();
-    if fresh.is_empty() {
+    let (found, in_progress) = emit_found(&scan, Some(image), tx, state);
+    if found == 0 {
         let _ = tx.send(CvEvent::Status(tr(
             ru,
-            &format!("Строк: {}, новых выполненных достижений нет", lines.len()),
-            &format!("Lines: {}, no new completed achievements", lines.len()),
+            &format!(
+                "Строк: {}, новых нет · в процессе {}",
+                lines.len(),
+                in_progress
+            ),
+            &format!(
+                "Lines: {}, no new · in progress {}",
+                lines.len(),
+                in_progress
+            ),
         )));
-    } else {
-        for id in fresh {
-            let _ = tx.send(CvEvent::Found(id));
-        }
     }
 }
 
@@ -1676,6 +1795,7 @@ mod tests {
             text: text.to_string(),
             x,
             y,
+            h: 30.0,
         }
     }
 
@@ -1877,6 +1997,29 @@ mod tests {
         assert!(vision::frames_differ(&[], &a));
     }
 
+    /// Подсчёт ярких звёзд на медали: яркие кляксы считаются, тусклые - нет.
+    #[test]
+    fn star_count_reads_bright_blobs() {
+        use image::RgbaImage;
+        fn draw(img: &mut RgbaImage, x0: u32, y0: u32, size: u32, color: [u8; 4]) {
+            for yy in y0..y0 + size {
+                for xx in x0..x0 + size {
+                    img.put_pixel(xx, yy, image::Rgba(color));
+                }
+            }
+        }
+        let mut img = RgbaImage::from_pixel(400, 200, image::Rgba([20, 20, 30, 255]));
+        // Шаг строк 125 px: область медали слева от строки (x=200, y=100).
+        draw(&mut img, 120, 95, 24, [250, 250, 250, 255]);
+        assert_eq!(vision::bright_stars(&img, 200.0, 100.0, 125.0), 1);
+        draw(&mut img, 150, 130, 22, [250, 250, 250, 255]);
+        assert_eq!(vision::bright_stars(&img, 200.0, 100.0, 125.0), 2);
+
+        let mut dim = RgbaImage::from_pixel(400, 200, image::Rgba([20, 20, 30, 255]));
+        draw(&mut dim, 120, 95, 24, [150, 130, 120, 255]);
+        assert_eq!(vision::bright_stars(&dim, 200.0, 100.0, 125.0), 0);
+    }
+
     /// Переключение этапов и переход к следующему этапу.
     #[test]
     fn stage_progress_toggle() {
@@ -1926,64 +2069,75 @@ mod tests {
             .collect();
         samples.sort();
 
+        let mut stars_total = 0usize;
+        let mut stars_ok = 0usize;
+        let mut debug_rows: Vec<(String, f64, f64, f64, u32, usize, bool)> = Vec::new();
         for path in samples {
             let stem = path.file_stem().unwrap().to_string_lossy().to_string();
             let cache = cache_dir.join(format!("{stem}.json"));
             let lines: Vec<vision::OcrLine> = if cache.exists() {
-                let raw: Vec<(String, f64, f64)> =
+                let raw: Vec<(String, f64, f64, f64)> =
                     serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
                 raw.into_iter()
-                    .map(|(text, x, y)| vision::OcrLine { text, x, y })
+                    .map(|(text, x, y, h)| vision::OcrLine { text, x, y, h })
                     .collect()
             } else {
                 let lines = vision::ocr_image(&path).expect("ocr");
-                let raw: Vec<(String, f64, f64)> =
-                    lines.iter().map(|l| (l.text.clone(), l.x, l.y)).collect();
+                let raw: Vec<(String, f64, f64, f64)> =
+                    lines.iter().map(|l| (l.text.clone(), l.x, l.y, l.h)).collect();
                 fs::write(&cache, serde_json::to_vec(&raw).unwrap()).unwrap();
                 lines
             };
 
             let scan = analyze_lines(&lines, &names, &categories);
-            let name_of = |id: i64| {
-                data.achievements
-                    .iter()
-                    .find(|a| a.id == id)
-                    .map(|a| a.name_ru.clone())
-                    .unwrap_or_default()
-            };
+            let image = image::open(&path).ok().map(|img| img.to_rgba8());
             println!(
-                "\n=== {stem}: recognized={} matched={} completed={:?}",
+                "\n=== {stem}: recognized={} matched={} rows={}",
                 scan.recognized,
                 scan.matched,
-                scan.completed.iter().map(|id| name_of(*id)).collect::<Vec<_>>()
+                scan.rows.len()
             );
-            for (id, name) in &names {
-                for l in &lines {
-                    let n = vision::normalize(&l.text);
-                    if vision::text_matches(name, &n) {
-                        let near_stamp = lines.iter().any(|s| {
-                            let sn = vision::normalize(&s.text);
-                            is_completion_stamp(&sn)
-                                && (s.y - l.y).abs() <= 56.0
-                                && s.x > l.x + 10.0
-                        });
-                        println!(
-                            "    name[{id}] {:?} <= line {:?} y={:.0}{}",
-                            name_of(*id),
-                            l.text,
-                            l.y,
-                            if near_stamp { "  [STAMP]" } else { "" }
-                        );
-                        break;
-                    }
-                }
-            }
-            for l in &lines {
-                let n = vision::normalize(&l.text);
-                if is_completion_stamp(&n) {
-                    println!("    stamp: {:?} x={:.0} y={:.0}", l.text, l.x, l.y);
-                }
+            for row in &scan.rows {
+                let achievement = data.achievements.iter().find(|a| a.id == row.id);
+                let name = achievement.map(|a| a.name_ru.clone()).unwrap_or_default();
+                let stages = achievement.map(|a| a.stages.len()).unwrap_or(0);
+                let stars = image
+                    .as_ref()
+                    .map(|img| {
+                        let pitch = row_pitch(&scan.rows, img.height());
+                        vision::bright_stars(img, row.x, row.y, pitch)
+                    })
+                    .unwrap_or(0);
+                let verdict = if stars as usize == stages && row.by_stamp {
+                    stars_total += 1;
+                    stars_ok += 1;
+                    "ok"
+                } else if stars == 0 && !row.by_stamp {
+                    "todo"
+                } else {
+                    stars_total += 1;
+                    "CHECK"
+                };
+                println!(
+                    "    {name}: stars={stars} stages={stages} stamp={} toast={} [{verdict}]",
+                    row.by_stamp, row.by_toast
+                );
+                debug_rows.push((
+                    stem.clone(),
+                    row.x,
+                    row.y,
+                    row.h,
+                    stars,
+                    stages,
+                    row.by_stamp,
+                ));
             }
         }
+        fs::create_dir_all("../../target/star-debug").ok();
+        let _ = fs::write(
+            "../../target/star-debug/rows.json",
+            serde_json::to_vec(&debug_rows).unwrap(),
+        );
+        println!("\nstars match stages: {stars_ok}/{stars_total}");
     }
 }

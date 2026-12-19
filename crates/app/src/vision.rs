@@ -24,6 +24,8 @@ pub struct OcrLine {
     pub x: f64,
     /// Вертикальная позиция строки на кадре (для сопоставления строк списка).
     pub y: f64,
+    /// Высота строки текста: по ней масштабируется область медали слева.
+    pub h: f64,
 }
 
 /// OCR-движок Windows, созданный один раз на поток и переиспользуемый.
@@ -121,6 +123,7 @@ impl Ocr {
             let text = line.Text().map(|t| t.to_string_lossy()).unwrap_or_default();
             let mut x = f64::MAX;
             let mut y = f64::MAX;
+            let mut bottom = f64::MIN;
             if let Ok(words) = line.Words() {
                 for wi in 0..words.Size().unwrap_or(0) {
                     let Ok(word) = words.GetAt(wi) else {
@@ -129,6 +132,7 @@ impl Ocr {
                     if let Ok(rect) = word.BoundingRect() {
                         x = x.min(rect.X as f64);
                         y = y.min(rect.Y as f64);
+                        bottom = bottom.max((rect.Y + rect.Height) as f64);
                     }
                 }
             }
@@ -136,6 +140,7 @@ impl Ocr {
                 text,
                 x: if x == f64::MAX { 0.0 } else { x },
                 y: if y == f64::MAX { 0.0 } else { y },
+                h: if y == f64::MAX { 0.0 } else { bottom - y },
             });
         }
         Ok(lines)
@@ -265,6 +270,97 @@ pub fn frames_differ(previous: &[u8], current: &[u8]) -> bool {
     // сдвиг картинки (прокрутка) - повод прогнать OCR. Мелкая анимация фона
     // кадр «не меняет».
     mean > 2.0 || strong >= 1
+}
+
+// ── Звёзды на медали достижения ────────────────────────────────────────────
+
+/// Сколько ярких звёзд на медали слева от строки названия.
+///
+/// Медаль достижения: золотые лавры, внутри ромба - белые звёзды. У
+/// выполненных достижений звёзды яркие (по одной на пройденный этап), у
+/// невыполненных - тусклые. Лавры и блёстки отсекаются порогом яркости
+/// и площадью компоненты.
+///
+/// `pitch` - шаг строк списка достижений в пикселях: по нему масштабируется
+/// область медали (интерфейс игры растёт вместе с разрешением кадра).
+pub fn bright_stars(image: &RgbaImage, x: f64, y: f64, pitch: f64) -> u32 {
+    if pitch < 20.0 {
+        return 0;
+    }
+    // Область медали относительно левого верхнего угла строки названия.
+    let (iw, ih) = image.dimensions();
+    let x0 = ((x - 1.0 * pitch).max(0.0) as u32).min(iw);
+    let x1 = ((x - 0.05 * pitch).max(0.0) as u32).min(iw);
+    let y0 = ((y - 0.3 * pitch).max(0.0) as u32).min(ih);
+    let y1 = ((y + 0.55 * pitch).max(0.0) as u32).min(ih);
+    if x1 <= x0 || y1 <= y0 {
+        return 0;
+    }
+
+    let w = (x1 - x0) as usize;
+    let ht = (y1 - y0) as usize;
+    // Маска очень ярких (белых) пикселей: звёзды почти белые, лавры золотые.
+    let mut mask = vec![false; w * ht];
+    for yy in 0..ht {
+        for xx in 0..w {
+            let p = image.get_pixel(x0 + xx as u32, y0 + yy as u32);
+            mask[yy * w + xx] = p[0].min(p[1]).min(p[2]) > 210;
+        }
+    }
+
+    // Размер звезды растёт с разрешением кадра (квадратично от шага строк).
+    let min_area = (pitch * pitch * 0.001) as usize;
+    let max_area = (pitch * pitch * 0.12) as usize;
+
+    let mut visited = vec![false; w * ht];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut count = 0;
+    for start in 0..mask.len() {
+        if !mask[start] || visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        stack.push(start);
+        let mut area = 0usize;
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (usize::MAX, 0, usize::MAX, 0);
+        while let Some(index) = stack.pop() {
+            area += 1;
+            let cx = index % w;
+            let cy = index / w;
+            min_x = min_x.min(cx);
+            max_x = max_x.max(cx);
+            min_y = min_y.min(cy);
+            max_y = max_y.max(cy);
+            // 8-соседство: тонкие лучи звезды не распадаются на куски.
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = cx as i32 + dx;
+                    let ny = cy as i32 + dy;
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= ht as i32 {
+                        continue;
+                    }
+                    let next = ny as usize * w + nx as usize;
+                    if mask[next] && !visited[next] {
+                        visited[next] = true;
+                        stack.push(next);
+                    }
+                }
+            }
+        }
+        let bw = (max_x - min_x + 1) as f64;
+        let bh = (max_y - min_y + 1) as f64;
+        let aspect = bw / bh;
+        let filled = area as f64 / (bw * bh);
+        // Звезда - компактная клякса; свечение снизу - рыхлое и огромное,
+        // блёстки - мелкие.
+        if area >= min_area && area <= max_area && (0.45..=2.2).contains(&aspect) && filled > 0.2 {
+            count += 1;
+        }
+    }
+    count.min(6)
 }
 
 // ── Сопоставление текста ────────────────────────────────────────────────────
