@@ -155,13 +155,6 @@ fn init_winrt() {
     }
 }
 
-/// Распознать текст на изображении (PNG/JPG) встроенным OCR Windows.
-/// Удобная обёртка без отмены (используется тестами).
-#[cfg(test)]
-pub fn ocr_image(path: &Path) -> Result<Vec<OcrLine>> {
-    Ocr::new()?.recognize_file(path)
-}
-
 /// Запустить ffmpeg, который сохраняет кадры RTMP-потока в каталог (1 кадр / 3 с).
 #[allow(dead_code)]
 pub fn spawn_rtmp_frames(url: &str, dir: &Path) -> Result<std::process::Child> {

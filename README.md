@@ -1,8 +1,16 @@
 # EasyImpact
 
+[![ci](https://github.com/Terramin/EasyImpact/actions/workflows/ci.yml/badge.svg)](https://github.com/Terramin/EasyImpact/actions/workflows/ci.yml)
+[![release](https://github.com/Terramin/EasyImpact/actions/workflows/release.yml/badge.svg)](https://github.com/Terramin/EasyImpact/actions/workflows/release.yml)
+[![license: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+
 Универсальный компаньон для Genshin Impact: интерактивная карта Тейвата и трекер достижений с распознаванием по кадрам игры.
 
 Фанатский проект, не связан с HoYoverse. Все ассеты Genshin Impact принадлежат HoYoverse.
+
+## Скачать
+
+Готовые сборки для Windows: [Releases](https://github.com/Terramin/EasyImpact/releases).
 
 ## Стек
 
@@ -38,9 +46,12 @@
 ```bash
 cargo build      # десктоп
 cargo run
+cargo test       # тесты (OCR-тесты пропускаются, если движок OCR недоступен)
 ```
 
 Android: потребуется Android SDK/NDK и `cargo-apk` (позже).
+
+Релиз собирается CI при пуше тега `v*` (`.github/workflows/release.yml`): Windows-бинарник упаковывается в zip и прикрепляется к GitHub Release.
 
 ## Данные и утилиты
 
@@ -58,5 +69,14 @@ crates/app/src/      Rust: контроллеры, тайлы, иконки, CV,
 crates/core/         доменные модели
 data/offline/        офлайн-ассеты карты
 data/cv-samples/     скриншоты для калибровки CV
-tools/               скрипты сборки данных и OCR
+tools/               скрипты сборки данных
+.github/workflows/   CI и релиз
 ```
+
+## Лицензия
+
+Код проекта распространяется под [GNU General Public License v3](LICENSE) или более поздней версией
+(GPL-3.0-or-later).
+
+Ассеты и материалы Genshin Impact (иконки, тайлы карты, скриншоты игры) принадлежат HoYoverse
+и под GPL не попадают: проект фанатский и не связан с HoYoverse.
