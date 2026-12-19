@@ -46,6 +46,18 @@ impl Ocr {
         Ok(Self { engine })
     }
 
+    /// Языки, доступные движку OCR (BCP-47, например "ru-RU").
+    pub fn available_languages() -> Result<Vec<String>> {
+        init_winrt();
+        let languages = OcrEngine::AvailableRecognizerLanguages()?;
+        let mut out = Vec::new();
+        for index in 0..languages.Size()? {
+            let language = languages.GetAt(index)?;
+            out.push(language.LanguageTag()?.to_string_lossy());
+        }
+        Ok(out)
+    }
+
     /// Распознать текст на изображении из памяти (кадры захвата не пишутся на диск).
     pub fn recognize_image(&self, image: &RgbaImage) -> Result<Vec<OcrLine>> {
         let (width, height) = image.dimensions();

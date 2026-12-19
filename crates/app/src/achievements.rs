@@ -1838,6 +1838,13 @@ mod tests {
                 return;
             }
         };
+        // Тестовые кадры - русский интерфейс игры: без русского OCR-пакета
+        // (например, на CI-раннере) английский движок их не прочитает.
+        let languages = vision::Ocr::available_languages().unwrap_or_default();
+        if !languages.iter().any(|l| l.starts_with("ru")) {
+            eprintln!("нет русского OCR-пакета {languages:?}, тест пропущен");
+            return;
+        }
         let recognize = |path: &Path| match ocr.recognize_file(path) {
             Ok(lines) => Some(lines),
             Err(err) => {
