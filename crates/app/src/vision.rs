@@ -1,23 +1,21 @@
-//! Компьютерное зрение: OCR кадров игры и утилиты сопоставления текста.
+//! Компьютерное зрение: OCR кадров игры встроенным движком Windows
+//! (`Windows.Media.Ocr`) напрямую через WinRT - без внешних процессов.
+//! Движок создаётся один раз и переиспользуется на все кадры.
 //!
-//! OCR выполняется встроенным движком Windows (Windows.Media.Ocr) через
-//! PowerShell-обвязку `tools/ocr.ps1` — без внешних зависимостей.
 //! Кадры RTMP-потока вытаскивает ffmpeg, если он установлен.
 
-use std::{
-    fs,
-    io::Read,
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        OnceLock,
-    },
-    time::Duration,
-};
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use image::RgbaImage;
+use windows::{
+    core::HSTRING,
+    Graphics::Imaging::{BitmapDecoder, BitmapPixelFormat, SoftwareBitmap},
+    Media::Ocr::OcrEngine,
+    Storage::{FileAccessMode, StorageFile},
+    Storage::Streams::DataWriter,
+    Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED},
+};
 
 #[derive(Clone, Debug)]
 pub struct OcrLine {
@@ -28,159 +26,147 @@ pub struct OcrLine {
     pub y: f64,
 }
 
-#[derive(Deserialize)]
-struct OcrOutput {
-    lines: Vec<OcrLineRaw>,
+/// OCR-движок Windows, созданный один раз на поток и переиспользуемый.
+/// `OcrEngine` не потокобезопасен: каждый рабочий поток создаёт свой.
+pub struct Ocr {
+    engine: OcrEngine,
 }
 
-#[derive(Deserialize)]
-struct OcrLineRaw {
-    text: String,
-    #[serde(default)]
-    words: Vec<OcrWord>,
+impl Ocr {
+    pub fn new() -> Result<Self> {
+        init_winrt();
+        let engine = OcrEngine::TryCreateFromUserProfileLanguages().or_else(|_| {
+            // Если язык профиля не поддерживается OCR, берём первый доступный.
+            let languages = OcrEngine::AvailableRecognizerLanguages()?;
+            let first = languages.GetAt(0)?;
+            OcrEngine::TryCreateFromLanguage(&first)
+        })?;
+        Ok(Self { engine })
+    }
+
+    /// Распознать текст на изображении из памяти (кадры захвата не пишутся на диск).
+    pub fn recognize_image(&self, image: &RgbaImage) -> Result<Vec<OcrLine>> {
+        let (width, height) = image.dimensions();
+        if width == 0 || height == 0 {
+            bail!("пустой кадр");
+        }
+        // Windows OCR ждёт BGRA8; кадр захвата - RGBA8.
+        let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+        for pixel in image.pixels() {
+            bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+        let writer = DataWriter::new().context("DataWriter")?;
+        writer.WriteBytes(&bgra).context("запись пикселей кадра")?;
+        let buffer = writer.DetachBuffer().context("буфер кадра")?;
+        let bitmap =
+            SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Bgra8, width as i32, height as i32)
+                .context("SoftwareBitmap из кадра")?;
+        self.recognize_bitmap(&bitmap)
+    }
+
+    /// Распознать текст на изображении из файла (скриншоты для тестов и скана папки).
+    pub fn recognize_file(&self, path: &Path) -> Result<Vec<OcrLine>> {
+        if !path.exists() {
+            bail!("файл не найден: {}", path.display());
+        }
+        // WinRT требует абсолютный нормализованный путь.
+        let path = std::fs::canonicalize(path)
+            .with_context(|| format!("путь не найден: {}", path.display()))?;
+        let path = match path.to_string_lossy().strip_prefix(r"\\?\") {
+            Some(stripped) => PathBuf::from(stripped),
+            None => path,
+        };
+        let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))
+            .context("StorageFile")?
+            .join()
+            .context("открытие файла кадра")?;
+        let stream = file
+            .OpenAsync(FileAccessMode::Read)
+            .context("поток файла кадра")?
+            .join()
+            .context("чтение файла кадра")?;
+        let decoder = BitmapDecoder::CreateAsync(&stream)
+            .context("декодер изображения")?
+            .join()
+            .context("декодирование изображения")?;
+        let bitmap = decoder
+            .GetSoftwareBitmapAsync()
+            .context("растровое изображение")?
+            .join()
+            .context("получение SoftwareBitmap")?;
+        self.recognize_bitmap(&bitmap)
+    }
+
+    fn recognize_bitmap(&self, bitmap: &SoftwareBitmap) -> Result<Vec<OcrLine>> {
+        // Движок принимает Bgra8/Gray8; при другом формате конвертируем.
+        let format = bitmap.BitmapPixelFormat().context("формат кадра")?;
+        let bitmap = if format == BitmapPixelFormat::Bgra8 {
+            bitmap.clone()
+        } else {
+            SoftwareBitmap::Convert(bitmap, BitmapPixelFormat::Bgra8).context("конвертация кадра")?
+        };
+        let result = self
+            .engine
+            .RecognizeAsync(&bitmap)
+            .context("OCR")?
+            .join()
+            .context("распознавание текста")?;
+
+        let raw_lines = result.Lines().context("строки OCR")?;
+        let mut lines = Vec::with_capacity(raw_lines.Size().unwrap_or(0) as usize);
+        for index in 0..raw_lines.Size().unwrap_or(0) {
+            let Ok(line) = raw_lines.GetAt(index) else {
+                continue;
+            };
+            let text = line.Text().map(|t| t.to_string_lossy()).unwrap_or_default();
+            let mut x = f64::MAX;
+            let mut y = f64::MAX;
+            if let Ok(words) = line.Words() {
+                for wi in 0..words.Size().unwrap_or(0) {
+                    let Ok(word) = words.GetAt(wi) else {
+                        continue;
+                    };
+                    if let Ok(rect) = word.BoundingRect() {
+                        x = x.min(rect.X as f64);
+                        y = y.min(rect.Y as f64);
+                    }
+                }
+            }
+            lines.push(OcrLine {
+                text,
+                x: if x == f64::MAX { 0.0 } else { x },
+                y: if y == f64::MAX { 0.0 } else { y },
+            });
+        }
+        Ok(lines)
+    }
 }
 
-#[derive(Deserialize)]
-struct OcrWord {
-    x: f64,
-    y: f64,
+/// WinRT в потоке должен быть инициализирован; повторный вызов безопасен,
+/// а ошибка «другой режим апартамента» не мешает работе WinRT.
+fn init_winrt() {
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
 }
 
 /// Распознать текст на изображении (PNG/JPG) встроенным OCR Windows.
 /// Удобная обёртка без отмены (используется тестами).
 #[cfg(test)]
 pub fn ocr_image(path: &Path) -> Result<Vec<OcrLine>> {
-    ocr_image_with_cancel(path, None)
-}
-
-/// То же, но с возможностью прервать: процесс PowerShell убивается, когда
-/// флаг отмены выставлен (иначе скан папки ждал бы каждый кадр до конца).
-pub fn ocr_image_with_cancel(path: &Path, cancel: Option<&AtomicBool>) -> Result<Vec<OcrLine>> {
-    if !path.exists() {
-        bail!("файл не найден: {}", path.display());
-    }
-    // WinRT требует абсолютный нормализованный путь.
-    let path = std::fs::canonicalize(path)
-        .with_context(|| format!("путь не найден: {}", path.display()))?;
-    let path = match path.to_string_lossy().strip_prefix(r"\\?\") {
-        Some(stripped) => PathBuf::from(stripped),
-        None => path,
-    };
-
-    let script = ocr_script()?;
-    let mut child = Command::new("powershell")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(script)
-        .arg("-Path")
-        .arg(&path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("не удалось запустить powershell")?;
-
-    // Читаем вывод в отдельных потоках, чтобы процесс не заблокировался на
-    // заполненном буфере, пока мы ждём его завершения.
-    let mut stdout = child.stdout.take().context("нет stdout у OCR")?;
-    let mut stderr = child.stderr.take().context("нет stderr у OCR")?;
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
-        buf
-    });
-
-    let mut cancelled = false;
-    let status = loop {
-        if let Some(flag) = cancel {
-            if flag.load(Ordering::Relaxed) {
-                cancelled = true;
-                let _ = child.kill();
-                break child.wait()?;
-            }
-        }
-        match child.try_wait()? {
-            Some(status) => break status,
-            None => std::thread::sleep(Duration::from_millis(30)),
-        }
-    };
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
-
-    if cancelled {
-        bail!("OCR отменён");
-    }
-    if !status.success() {
-        bail!(
-            "OCR завершился с ошибкой: {}",
-            String::from_utf8_lossy(&stderr).trim()
-        );
-    }
-    parse_ocr_output(&stdout)
-}
-
-/// PowerShell-обвязка OCR: 5 КБ скрипта пишутся во временный файл один раз за запуск.
-fn ocr_script() -> Result<&'static PathBuf> {
-    static SCRIPT: OnceLock<Option<PathBuf>> = OnceLock::new();
-    SCRIPT
-        .get_or_init(|| {
-            let path = std::env::temp_dir().join("easyimpact_ocr.ps1");
-            fs::write(&path, include_str!("../../../tools/ocr.ps1"))
-                .ok()
-                .map(|_| path)
-        })
-        .as_ref()
-        .context("не удалось записать OCR-скрипт")
-}
-
-fn parse_ocr_output(bytes: &[u8]) -> Result<Vec<OcrLine>> {
-    // PowerShell 5.1 пишет вывод перенаправления в UTF-16LE с BOM.
-    let text = if bytes.starts_with(&[0xFF, 0xFE]) {
-        let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        String::from_utf16(&units)?
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
-    };
-
-    let parsed: OcrOutput = serde_json::from_str(text.trim()).context("некорректный JSON от OCR")?;
-    Ok(parsed
-        .lines
-        .into_iter()
-        .map(|line| {
-            let y = line
-                .words
-                .iter()
-                .map(|w| w.y)
-                .fold(f64::MAX, f64::min);
-            let x = line
-                .words
-                .iter()
-                .map(|w| w.x)
-                .fold(f64::MAX, f64::min);
-            OcrLine {
-                text: line.text,
-                x: if x == f64::MAX { 0.0 } else { x },
-                y: if y == f64::MAX { 0.0 } else { y },
-            }
-        })
-        .collect())
+    Ocr::new()?.recognize_file(path)
 }
 
 /// Запустить ffmpeg, который сохраняет кадры RTMP-потока в каталог (1 кадр / 3 с).
 #[allow(dead_code)]
 pub fn spawn_rtmp_frames(url: &str, dir: &Path) -> Result<std::process::Child> {
+    use std::process::{Command, Stdio};
     if Command::new("ffmpeg").arg("-version").output().is_err() {
         bail!("ffmpeg не найден: установите ffmpeg для захвата RTMP");
     }
-    fs::create_dir_all(dir)?;
-    for entry in fs::read_dir(dir)?.flatten() {
-        let _ = fs::remove_file(entry.path());
+    std::fs::create_dir_all(dir)?;
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let _ = std::fs::remove_file(entry.path());
     }
 
     let pattern = dir.join("frame_%05d.png");
@@ -204,7 +190,7 @@ pub fn spawn_rtmp_frames(url: &str, dir: &Path) -> Result<std::process::Child> {
 /// Кадры, появившиеся в каталоге после запуска потока.
 #[allow(dead_code)]
 pub fn frames_in(dir: &Path) -> Vec<PathBuf> {
-    let mut frames: Vec<PathBuf> = fs::read_dir(dir)
+    let mut frames: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|entries| {
             entries
                 .flatten()
@@ -216,6 +202,72 @@ pub fn frames_in(dir: &Path) -> Vec<PathBuf> {
     frames.sort();
     frames
 }
+
+// ── Сравнение кадров ─────────────────────────────────────────────────────────
+
+const SIG_W: u32 = 40;
+const SIG_H: u32 = 24;
+
+/// Подпись кадра: сетка средних яркостей. Дешёвая проверка «экран изменился?»,
+/// чтобы не гонять OCR на статичном кадре по 10 раз в секунду.
+pub fn frame_signature(image: &RgbaImage) -> Vec<u8> {
+    let (iw, ih) = image.dimensions();
+    if iw == 0 || ih == 0 {
+        return Vec::new();
+    }
+    let mut sig = vec![0u8; (SIG_W * SIG_H) as usize];
+    for gy in 0..SIG_H {
+        let y0 = gy * ih / SIG_H;
+        let y1 = ((gy + 1) * ih / SIG_H).max(y0 + 1);
+        for gx in 0..SIG_W {
+            let x0 = gx * iw / SIG_W;
+            let x1 = ((gx + 1) * iw / SIG_W).max(x0 + 1);
+            let step_x = ((x1 - x0) / 8).max(1);
+            let step_y = ((y1 - y0) / 8).max(1);
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            let mut y = y0;
+            while y < y1 {
+                let mut x = x0;
+                while x < x1 {
+                    let p = image.get_pixel(x, y);
+                    sum += (p[0] as u64 + p[1] as u64 + p[2] as u64) / 3;
+                    count += 1;
+                    x += step_x;
+                }
+                y += step_y;
+            }
+            if count > 0 {
+                sig[(gy * SIG_W + gx) as usize] = (sum / count) as u8;
+            }
+        }
+    }
+    sig
+}
+
+/// Кадр заметно отличается от подписи предыдущего. Порог намеренно чуткий:
+/// лучше лишний раз прогнать OCR, чем пропустить новое достижение.
+pub fn frames_differ(previous: &[u8], current: &[u8]) -> bool {
+    if previous.len() != current.len() || current.is_empty() {
+        return true;
+    }
+    let mut total = 0u64;
+    let mut strong = 0u32;
+    for (a, b) in previous.iter().zip(current) {
+        let diff = a.abs_diff(*b);
+        total += diff as u64;
+        if diff > 24 {
+            strong += 1;
+        }
+    }
+    let mean = total as f64 / current.len() as f64;
+    // Любая контрастная перемена (штамп, всплывашка, новая строка) или общий
+    // сдвиг картинки (прокрутка) - повод прогнать OCR. Мелкая анимация фона
+    // кадр «не меняет».
+    mean > 2.0 || strong >= 1
+}
+
+// ── Сопоставление текста ────────────────────────────────────────────────────
 
 /// Нормализация текста для сравнения: нижний регистр, только слова.
 pub fn normalize(text: &str) -> String {
@@ -249,41 +301,82 @@ pub fn similarity(a: &str, b: &str) -> f64 {
     1.0 - distance / a.len().max(b.len()) as f64
 }
 
-/// Строка OCR достаточно близка к названию достижения.
-pub fn text_matches(name: &str, line: &str) -> bool {
+/// Римские цифры в названиях этапов (I/II/III/...): главный различитель
+/// соседних достижений одной серии.
+fn is_roman_numeral(word: &str) -> bool {
+    matches!(
+        word,
+        "i" | "ii"
+            | "iii"
+            | "iv"
+            | "v"
+            | "vi"
+            | "vii"
+            | "viii"
+            | "ix"
+            | "x"
+            | "xi"
+            | "xii"
+            | "xiii"
+            | "xiv"
+            | "xv"
+    )
+}
+
+/// Оценка совпадения названия достижения со строкой OCR (0..1).
+/// `None` - строка не является этим названием.
+pub fn match_score(name: &str, line: &str) -> Option<f64> {
     if name.is_empty() || line.is_empty() {
-        return false;
+        return None;
     }
     let name_words: Vec<&str> = name.split(' ').collect();
     let line_words: Vec<&str> = line.split(' ').collect();
     if name_words.is_empty() || line_words.is_empty() {
-        return false;
+        return None;
     }
     // Слишком длинная строка - это описание, а не название.
     if line_words.len() > name_words.len() + 4 {
-        return false;
+        return None;
     }
     if line == name {
-        return true;
+        return Some(1.0);
     }
 
     fn word_hit(word: &str, pool: &[&str]) -> bool {
-        pool.iter()
-            .any(|candidate| *candidate == word || similarity(word, candidate) > 0.82)
+        pool.iter().any(|candidate| {
+            *candidate == word || (word.len() >= 4 && similarity(word, candidate) > 0.82)
+        })
     }
 
-    // Почти все слова названия должны быть в строке.
+    // Номера этапов (I/II/III, 1/9) должны совпадать точно: иначе строка
+    // «Маниту укажут путь домой III» засчитает ещё I и II.
+    for word in &name_words {
+        let numbered = is_roman_numeral(word) || word.chars().any(|c| c.is_ascii_digit());
+        if numbered && !line_words.contains(word) {
+            return None;
+        }
+    }
+
     let coverage = name_words
         .iter()
         .filter(|w| word_hit(w, &line_words))
         .count() as f64
         / name_words.len() as f64;
+    let sim = similarity(name, line);
 
-    if name_words.len() >= 2 && coverage >= 0.85 {
-        return true;
+    let close = if name_words.len() >= 2 {
+        coverage >= 0.8
+    } else {
+        coverage == 1.0 && sim > 0.75
+    };
+    if !close && sim < 0.86 {
+        return None;
     }
-    if name_words.len() == 1 {
-        return coverage == 1.0 && similarity(name, line) > 0.8;
-    }
-    similarity(name, line) >= 0.9
+    // Похожесть, но с бонусом за полное покрытие слов названия.
+    Some(sim.max(coverage * 0.9))
+}
+
+/// Строка OCR достаточно близка к названию достижения.
+pub fn text_matches(name: &str, line: &str) -> bool {
+    match_score(name, line).is_some()
 }

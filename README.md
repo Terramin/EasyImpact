@@ -9,7 +9,7 @@
 - **Rust** (edition 2024)
 - **Slint 1.19** — нативный кроссплатформенный UI (Windows / Linux / macOS / Android), без WebView
 - Захват экрана/окна — `xcap`
-- OCR — встроенный движок Windows (`Windows.Media.Ocr`) через `tools/ocr.ps1`
+- OCR — встроенный движок Windows (`Windows.Media.Ocr`) напрямую через WinRT
 - RTMP-поток (опционально) — `ffmpeg`, если установлен
 
 ## Возможности
@@ -47,7 +47,7 @@ Android: потребуется Android SDK/NDK и `cargo-apk` (позже).
 - Тайлы: `https://act-webstatic.hoyoverse.com/map_manage/map/{map}/{version}/{x}_{y}_{P|N}{z}.png`
 - Достижения: [theBowja/genshin-db](https://github.com/theBowja/genshin-db) → `python tools/build_achievements.py <genshin-db> crates/app/assets/achievements.json`
 - Офлайн-ассеты: `cargo run --example offline_assets`
-- OCR: `tools/ocr.ps1` (встраивается в приложение)
+- OCR: встроенный `Windows.Media.Ocr` (WinRT), язык берётся из профиля Windows
 
 ## Структура
 

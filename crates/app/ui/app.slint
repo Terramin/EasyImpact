@@ -218,12 +218,13 @@ export component RecIndicator inherits Window {
     icon: @image-url("../assets/icon.png");
     width: 172px;
     height: 36px;
-    background: transparent;
+    background: #171a21;
     in-out property <string> elapsed-text: "00:00";
     callback stop-clicked();
 
     Rectangle {
-        border-radius: 10px;
+        width: 100%;
+        height: 100%;
         background: #171a21;
         border-width: 1px;
         border-color: #d3bc8e66;

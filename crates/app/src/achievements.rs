@@ -284,6 +284,14 @@ fn toast_positions(normalized: &[(String, f64, f64)]) -> Vec<f64> {
     positions
 }
 
+/// Первые 4 символа слова - ключ предфильтра сопоставления названий.
+fn word_prefix(word: &str) -> &str {
+    match word.char_indices().nth(4) {
+        Some((i, _)) => &word[..i],
+        None => word,
+    }
+}
+
 /// Разобрать строки OCR: проверить, что кадр - экран достижений, и собрать
 /// только реально выполненные достижения: штамп «Выполнено» рядом со строкой
 /// названия или всплывашка «Достижение достигнуто».
@@ -305,22 +313,68 @@ pub fn analyze_lines(
         .filter(|c| normalized.iter().any(|(n, ..)| vision::text_matches(c, n)))
         .count();
 
-    // Совпадения названий достижений со строками кадра.
-    let mut matches: Vec<(i64, f64, f64)> = Vec::new();
-    for (id, name) in names {
-        for (line, x, y) in &normalized {
-            if vision::text_matches(name, line) {
-                matches.push((*id, *x, *y));
-                break;
+    // Все пары «название - строка» с оценкой совпадения. Полный перебор
+    // 3200 названий на каждую строку слишком дорог для реального времени,
+    // поэтому сначала индекс по первым символам слов: кандидатом становится
+    // только название, у которого есть слово с тем же началом, что у слова
+    // строки (OCR обычно ошибается в середине слова, начало остаётся).
+    let mut word_index: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut short_names: Vec<usize> = Vec::new();
+    for (ni, (_, name)) in names.iter().enumerate() {
+        let mut indexed = false;
+        for word in name.split(' ') {
+            if word.chars().count() >= 3 {
+                word_index.entry(word_prefix(word)).or_default().push(ni);
+                indexed = true;
+            }
+        }
+        if !indexed {
+            short_names.push(ni);
+        }
+    }
+
+    let mut pairs: Vec<(usize, i64, f64)> = Vec::new();
+    for (index, (line, ..)) in normalized.iter().enumerate() {
+        let mut candidates: Vec<usize> = short_names.clone();
+        for word in line.split(' ') {
+            if word.chars().count() >= 3 {
+                if let Some(ids) = word_index.get(word_prefix(word)) {
+                    candidates.extend_from_slice(ids);
+                }
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        for ni in candidates {
+            let (id, name) = &names[ni];
+            if let Some(score) = vision::match_score(name, line) {
+                pairs.push((index, *id, score));
             }
         }
     }
-    let mut matched_ids: Vec<i64> = matches.iter().map(|(id, ..)| *id).collect();
+    // В строке остаются только лучшие названия: строка «... III» не должна
+    // отмечать ещё и достижения I и II из той же серии.
+    let mut best_per_line = vec![0.0f64; normalized.len()];
+    for (index, _, score) in &pairs {
+        best_per_line[*index] = best_per_line[*index].max(*score);
+    }
+    pairs.retain(|(index, _, score)| *score >= best_per_line[*index] - 0.05);
+
+    // Каждому достижению - одна, самая похожая строка.
+    let mut best_by_id: HashMap<i64, (usize, f64)> = HashMap::new();
+    for (index, id, score) in &pairs {
+        let entry = best_by_id.entry(*id).or_insert((*index, *score));
+        if *score > entry.1 {
+            *entry = (*index, *score);
+        }
+    }
+    let matches: Vec<(i64, usize)> = best_by_id.into_iter().map(|(id, (i, _))| (id, i)).collect();
+    let mut matched_ids: Vec<i64> = matches.iter().map(|(id, _)| *id).collect();
     matched_ids.sort_unstable();
     matched_ids.dedup();
 
-    let recognized =
-        has_header || !toasts.is_empty() || category_hits >= 2 || matched_ids.len() >= 3;
+    let mut recognized =
+        has_header || !toasts.is_empty() || category_hits >= 2 || matched_ids.len() >= 2;
 
     // Штампы «Выполнено»/«Получить» (обычно справа от строки списка).
     let stamps: Vec<(f64, f64)> = normalized
@@ -330,13 +384,46 @@ pub fn analyze_lines(
         .collect();
 
     let mut completed: Vec<i64> = Vec::new();
+    // Кадр может быть без шапки и категорий, но со штампом/всплывашкой рядом
+    // с названием - этого достаточно, чтобы считать его экраном достижений.
+    if !recognized && !matches.is_empty() && (!stamps.is_empty() || !toasts.is_empty()) {
+        recognized = true;
+    }
     if recognized {
-        for (id, x, y) in &matches {
-            let near_stamp = stamps
-                .iter()
-                .any(|(sx, sy)| (sy - y).abs() <= 42.0 && *sx > *x + 20.0);
-            let near_toast = toasts.iter().any(|ty| (ty - y).abs() <= 120.0);
-            if near_stamp || near_toast {
+        // Штамп привязывается к ближайшему по вертикали названию, каждый
+        // штамп и каждое достижение - не больше одного раза.
+        let mut links: Vec<(f64, i64, usize)> = Vec::new();
+        for (id, index) in &matches {
+            let (_, x, y) = &normalized[*index];
+            for (si, (sx, sy)) in stamps.iter().enumerate() {
+                let dy = (sy - y).abs();
+                if dy <= 56.0 && *sx > *x + 10.0 {
+                    links.push((dy, *id, si));
+                }
+            }
+        }
+        links.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut used_ids: HashSet<i64> = HashSet::new();
+        let mut used_stamps: HashSet<usize> = HashSet::new();
+        for (_, id, si) in links {
+            if used_ids.contains(&id) || used_stamps.contains(&si) {
+                continue;
+            }
+            used_ids.insert(id);
+            used_stamps.insert(si);
+            completed.push(id);
+        }
+        for (id, index) in &matches {
+            let (line, _, y) = &normalized[*index];
+            // Штамп мог слипнуться со строкой названия: «Мелодия прошлого Выполнено».
+            if line
+                .split(' ')
+                .any(|w| matches!(w, "выполнено" | "получено" | "completed" | "claimed"))
+            {
+                completed.push(*id);
+            }
+            // Всплывашка «Достижение достигнуто» с названием рядом.
+            if toasts.iter().any(|ty| (ty - y).abs() <= 140.0) {
                 completed.push(*id);
             }
         }
@@ -1292,9 +1379,24 @@ fn capture_worker(
     tx: Sender<CvEvent>,
     cancel: Arc<AtomicBool>,
 ) {
-    let frame_path = std::env::temp_dir().join("easyimpact_capture.png");
+    let ocr = match vision::Ocr::new() {
+        Ok(ocr) => ocr,
+        Err(err) => {
+            let _ = tx.send(CvEvent::Status(tr(
+                ru,
+                &format!("OCR недоступен: {err}"),
+                &format!("OCR unavailable: {err}"),
+            )));
+            let _ = tx.send(CvEvent::Finished {
+                cancelled: true,
+                frames: 0,
+            });
+            return;
+        }
+    };
     let mut frames = 0u32;
     let mut seen: HashSet<i64> = HashSet::new();
+    let mut previous: Vec<u8> = Vec::new();
     while !cancel.load(Ordering::SeqCst) {
         let captured = if kind == 0 {
             capture::capture_screen()
@@ -1303,15 +1405,25 @@ fn capture_worker(
         };
         match captured {
             Ok(frame) => {
-                // Кадр сохраняется в один и тот же файл и освобождается сразу
-                // после распознавания — кадры не копятся в памяти.
-                if frame.image.save(&frame_path).is_ok() {
+                // Статичный экран не перераспознаём: OCR дороже сравнения подписей.
+                let signature = vision::frame_signature(&frame.image);
+                if vision::frames_differ(&previous, &signature) {
+                    previous = signature;
                     frames += 1;
                     let _ = tx.send(CvEvent::Frame {
                         index: frames,
                         total: 0,
                     });
-                    process_frame(&frame_path, &names, &categories, ru, &tx, &mut seen, &cancel);
+                    process_frame(
+                        &ocr,
+                        &frame.image,
+                        &names,
+                        &categories,
+                        ru,
+                        &tx,
+                        &mut seen,
+                        &cancel,
+                    );
                     if frames == 1 {
                         let _ = tx.send(CvEvent::Status(tr(
                             ru,
@@ -1329,17 +1441,15 @@ fn capture_worker(
                 )));
             }
         }
-        // Пауза между кадрами с проверкой отмены.
-        let mut waited = 0;
-        while waited < 25 {
+        // Короткая пауза между кадрами с проверкой отмены: всплывашки
+        // «Достижение достигнуто» живут пару секунд, их нельзя пропустить.
+        for _ in 0..3 {
             if cancel.load(Ordering::SeqCst) {
                 break;
             }
-            thread::sleep(Duration::from_millis(100));
-            waited += 1;
+            thread::sleep(Duration::from_millis(40));
         }
     }
-    let _ = std::fs::remove_file(&frame_path);
     let _ = tx.send(CvEvent::Finished {
         cancelled: true,
         frames,
@@ -1354,6 +1464,21 @@ fn folder_worker(
     tx: Sender<CvEvent>,
     cancel: Arc<AtomicBool>,
 ) {
+    let ocr = match vision::Ocr::new() {
+        Ok(ocr) => ocr,
+        Err(err) => {
+            let _ = tx.send(CvEvent::Status(tr(
+                ru,
+                &format!("OCR недоступен: {err}"),
+                &format!("OCR unavailable: {err}"),
+            )));
+            let _ = tx.send(CvEvent::Finished {
+                cancelled: true,
+                frames: 0,
+            });
+            return;
+        }
+    };
     let total = frames.len() as u32;
     let mut done = 0u32;
     let mut cancelled = false;
@@ -1368,7 +1493,7 @@ fn folder_worker(
             index: index as u32 + 1,
             total,
         });
-        match vision::ocr_image_with_cancel(path, Some(&cancel)) {
+        match ocr.recognize_file(path) {
             Ok(lines) => {
                 let scan = analyze_lines(&lines, &names, &categories);
                 if scan.recognized {
@@ -1415,7 +1540,8 @@ fn folder_worker(
 }
 
 fn process_frame(
-    path: &Path,
+    ocr: &vision::Ocr,
+    image: &image::RgbaImage,
     names: &[(i64, String)],
     categories: &[String],
     ru: bool,
@@ -1426,7 +1552,7 @@ fn process_frame(
     if cancel.load(Ordering::SeqCst) {
         return;
     }
-    let lines = match vision::ocr_image_with_cancel(path, Some(cancel)) {
+    let lines = match ocr.recognize_image(image) {
         Ok(lines) => lines,
         Err(err) => {
             if !cancel.load(Ordering::SeqCst) {
@@ -1689,6 +1815,68 @@ mod tests {
         assert!(scan.completed.is_empty());
     }
 
+    /// Серия «... I/II/III»: строка с III не засчитывает I и II.
+    #[test]
+    fn cv_stage_numbers_are_distinct() {
+        let names = vec![
+            (1i64, "маниту укажут путь домой i".to_string()),
+            (2i64, "маниту укажут путь домой ii".to_string()),
+            (3i64, "маниту укажут путь домой iii".to_string()),
+        ];
+        assert!(!vision::text_matches(
+            "маниту укажут путь домой i",
+            "маниту укажут путь домой iii"
+        ));
+        let lines = vec![
+            line("Достижения", 100.0, 30.0),
+            line("Маниту укажут путь домой III", 100.0, 300.0),
+            line("Выполнено", 800.0, 315.0),
+        ];
+        let scan = analyze_lines(&lines, &names, &[]);
+        assert_eq!(scan.completed, vec![3]);
+    }
+
+    /// Один штамп отмечает только ближайшую по вертикали строку.
+    #[test]
+    fn cv_stamp_marks_nearest_row_only() {
+        let names = vec![
+            (1i64, "первое достижение".to_string()),
+            (2i64, "второе достижение".to_string()),
+        ];
+        let lines = vec![
+            line("Достижения", 100.0, 30.0),
+            line("Первое достижение", 100.0, 300.0),
+            line("Второе достижение", 100.0, 340.0),
+            line("Выполнено", 800.0, 345.0),
+        ];
+        let scan = analyze_lines(&lines, &names, &[]);
+        assert_eq!(scan.completed, vec![2]);
+    }
+
+    /// Штамп, слипнувшийся со строкой названия, тоже засчитывается.
+    #[test]
+    fn cv_merged_stamp_line() {
+        let names = vec![(5i64, "мелодия прошлого".to_string())];
+        let lines = vec![
+            line("Достижения", 100.0, 30.0),
+            line("Мелодия прошлого Выполнено", 100.0, 300.0),
+        ];
+        let scan = analyze_lines(&lines, &names, &[]);
+        assert_eq!(scan.completed, vec![5]);
+    }
+
+    /// Подпись кадра: одинаковые кадры не отличаются, контрастная правка - да.
+    #[test]
+    fn frame_diff_detects_changes() {
+        let a = vec![10u8; 960];
+        assert!(!vision::frames_differ(&a, &a));
+        let mut b = a.clone();
+        b[500] = 200;
+        assert!(vision::frames_differ(&a, &b));
+        // Без предыдущего кадра всегда «изменился».
+        assert!(vision::frames_differ(&[], &a));
+    }
+
     /// Переключение этапов и переход к следующему этапу.
     #[test]
     fn stage_progress_toggle() {
@@ -1717,5 +1905,85 @@ mod tests {
         done.extend([11, 12]);
         assert!(!mark_next_incomplete(&mut done, &stages));
         assert_eq!(done.len(), 3);
+    }
+
+    /// Диагностика: прогон по всем скриншотам с кэшем OCR (медленный первый раз).
+    /// `cargo test -p app cv_probe_all -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn cv_probe_all() {
+        let data = load_data();
+        let names = data_names(&data);
+        let categories = data_categories(&data);
+        let cache_dir = Path::new("../../target/cv-ocr-cache");
+        fs::create_dir_all(cache_dir).unwrap();
+
+        let mut samples: Vec<PathBuf> = fs::read_dir(Path::new("../../data/cv-samples/achievements"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().map(|e| e == "png" || e == "jpg").unwrap_or(false))
+            .collect();
+        samples.sort();
+
+        for path in samples {
+            let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+            let cache = cache_dir.join(format!("{stem}.json"));
+            let lines: Vec<vision::OcrLine> = if cache.exists() {
+                let raw: Vec<(String, f64, f64)> =
+                    serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+                raw.into_iter()
+                    .map(|(text, x, y)| vision::OcrLine { text, x, y })
+                    .collect()
+            } else {
+                let lines = vision::ocr_image(&path).expect("ocr");
+                let raw: Vec<(String, f64, f64)> =
+                    lines.iter().map(|l| (l.text.clone(), l.x, l.y)).collect();
+                fs::write(&cache, serde_json::to_vec(&raw).unwrap()).unwrap();
+                lines
+            };
+
+            let scan = analyze_lines(&lines, &names, &categories);
+            let name_of = |id: i64| {
+                data.achievements
+                    .iter()
+                    .find(|a| a.id == id)
+                    .map(|a| a.name_ru.clone())
+                    .unwrap_or_default()
+            };
+            println!(
+                "\n=== {stem}: recognized={} matched={} completed={:?}",
+                scan.recognized,
+                scan.matched,
+                scan.completed.iter().map(|id| name_of(*id)).collect::<Vec<_>>()
+            );
+            for (id, name) in &names {
+                for l in &lines {
+                    let n = vision::normalize(&l.text);
+                    if vision::text_matches(name, &n) {
+                        let near_stamp = lines.iter().any(|s| {
+                            let sn = vision::normalize(&s.text);
+                            is_completion_stamp(&sn)
+                                && (s.y - l.y).abs() <= 56.0
+                                && s.x > l.x + 10.0
+                        });
+                        println!(
+                            "    name[{id}] {:?} <= line {:?} y={:.0}{}",
+                            name_of(*id),
+                            l.text,
+                            l.y,
+                            if near_stamp { "  [STAMP]" } else { "" }
+                        );
+                        break;
+                    }
+                }
+            }
+            for l in &lines {
+                let n = vision::normalize(&l.text);
+                if is_completion_stamp(&n) {
+                    println!("    stamp: {:?} x={:.0} y={:.0}", l.text, l.x, l.y);
+                }
+            }
+        }
     }
 }
