@@ -359,9 +359,17 @@ pub fn bright_stars(image: &RgbaImage, x: f64, y: f64, pitch: f64) -> u32 {
         let bh = (max_y - min_y + 1) as f64;
         let aspect = bw / bh;
         let filled = area as f64 / (bw * bh);
+        // Компонента, касающаяся границы области, - это рамка медали или
+        // обрезанное свечение, а не звезда внутри ромба.
+        let on_border = min_x == 0 || min_y == 0 || max_x == w - 1 || max_y == ht - 1;
         // Звезда - компактная клякса; свечение снизу - рыхлое и огромное,
         // блёстки - мелкие.
-        if area >= min_area && area <= max_area && (0.45..=2.2).contains(&aspect) && filled > 0.2 {
+        if !on_border
+            && area >= min_area
+            && area <= max_area
+            && (0.45..=2.2).contains(&aspect)
+            && filled > 0.2
+        {
             count += 1;
         }
     }

@@ -217,6 +217,10 @@ enum CvEvent {
 pub struct FrameScan {
     /// Кадр похож на экран достижений или на всплывашку о достижении.
     pub recognized: bool,
+    /// На кадре есть «якоря» интерфейса достижений (шапка, категория,
+    /// штамп или всплывашка), а не только похожие названия строк. Только
+    /// по таким кадрам звёзды медали считаются прогрессом.
+    pub anchored: bool,
     /// Базовые id достижений, которые реально выполнены на кадре.
     pub completed: Vec<i64>,
     /// Сколько названий достижений вообще нашлось в тексте кадра.
@@ -261,13 +265,30 @@ fn is_toast(line: &str) -> bool {
                 || line.contains("earned")))
 }
 
-/// Штамп выполненного достижения справа от строки списка.
+/// Штамп выполненного достижения справа от строки списка. OCR часто путает
+/// одну букву, поэтому кроме точного начала слова сравниваем первое слово
+/// нечётко: «Выполненo» с латинской «o» - всё ещё штамп.
 fn is_completion_stamp(line: &str) -> bool {
-    line.starts_with("выполнено")
-        || line.starts_with("completed")
-        || line.starts_with("получено")
-        || line.starts_with("получить")
-        || line.starts_with("claim")
+    const STEMS: [&str; 7] = [
+        "выполнено",
+        "получено",
+        "получить",
+        "completed",
+        "complete",
+        "claimed",
+        "claim",
+    ];
+    if STEMS.iter().any(|stem| line.starts_with(stem)) {
+        return true;
+    }
+    let first = line.split(' ').next().unwrap_or("");
+    // Нечётко сравниваем только с «состояниями»: «Получите...» из описания
+    // слишком похоже на «получить», но штампом не является.
+    const STATE_STEMS: [&str; 4] = ["выполнено", "получено", "completed", "claimed"];
+    first.chars().count() >= 5
+        && STATE_STEMS
+            .iter()
+            .any(|stem| vision::similarity(first, stem) >= 0.82)
 }
 
 /// Вертикальные позиции всплывашек «Достижение достигнуто».
@@ -279,23 +300,28 @@ fn toast_positions(normalized: &[(String, f64, f64, f64)]) -> Vec<f64> {
         .map(|(_, _, y, _)| *y)
         .collect();
 
-    let titles: Vec<f64> = normalized
+    let titles: Vec<(f64, f64)> = normalized
         .iter()
         .filter(|(n, ..)| {
             !n.chars().any(|c| c.is_ascii_digit())
                 && (n == "достижение" || n == "achievement")
         })
-        .map(|(_, _, y, _)| *y)
+        .map(|(_, _, y, h)| (*y, *h))
         .collect();
-    let verbs: Vec<f64> = normalized
+    let verbs: Vec<(f64, f64)> = normalized
         .iter()
         .filter(|(n, ..)| {
             n.contains("достигнуто") || n.contains("unlocked") || n.contains("получено достижение")
         })
-        .map(|(_, _, y, _)| *y)
+        .map(|(_, _, y, h)| (*y, *h))
         .collect();
-    for title in titles {
-        if verbs.iter().any(|verb| (verb - title).abs() <= 60.0) {
+    for (title, title_h) in titles {
+        // Порог между заголовком и глаголом масштабируется вместе с текстом.
+        let tolerance = title_h.max(10.0);
+        if verbs
+            .iter()
+            .any(|(verb, verb_h)| (verb - title).abs() <= tolerance.max(*verb_h) * 2.0)
+        {
             positions.push(title);
         }
     }
@@ -308,6 +334,37 @@ fn word_prefix(word: &str) -> &str {
         Some((i, _)) => &word[..i],
         None => word,
     }
+}
+
+/// Последние 4 символа слова - второй ключ предфильтра: он ловит случай,
+/// когда OCR испортил начало слова.
+fn word_suffix(word: &str) -> &str {
+    let skip = word.chars().count().saturating_sub(4);
+    match word.char_indices().nth(skip) {
+        Some((i, _)) => &word[i..],
+        None => word,
+    }
+}
+
+/// Масштаб интерфейса относительно 1080p: строка списка достижений там
+/// высотой около 28 px, и пиксельные пороги растут вместе с ней.
+fn ui_scale(line_height: f64) -> f64 {
+    if line_height <= 0.0 {
+        1.0
+    } else {
+        (line_height / 28.0).clamp(0.6, 3.0)
+    }
+}
+
+/// Медианная высота непустых OCR-строк кадра.
+fn median_line_height(lines: &[(String, f64, f64, f64)]) -> f64 {
+    let mut heights: Vec<f64> = lines
+        .iter()
+        .map(|(_, _, _, h)| *h)
+        .filter(|h| *h > 0.0)
+        .collect();
+    heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    heights.get(heights.len() / 2).copied().unwrap_or(0.0)
 }
 
 /// Разобрать строки OCR: проверить, что кадр - экран достижений, и собрать
@@ -333,16 +390,19 @@ pub fn analyze_lines(
 
     // Все пары «название - строка» с оценкой совпадения. Полный перебор
     // 3200 названий на каждую строку слишком дорог для реального времени,
-    // поэтому сначала индекс по первым символам слов: кандидатом становится
-    // только название, у которого есть слово с тем же началом, что у слова
-    // строки (OCR обычно ошибается в середине слова, начало остаётся).
+    // поэтому сначала индекс по словам: кандидатом становится название, у
+    // которого есть слово с тем же началом (или концом), что у слова строки.
     let mut word_index: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut short_names: Vec<usize> = Vec::new();
     for (ni, (_, name)) in names.iter().enumerate() {
         let mut indexed = false;
         for word in name.split(' ') {
-            if word.chars().count() >= 3 {
+            let length = word.chars().count();
+            if length >= 3 {
                 word_index.entry(word_prefix(word)).or_default().push(ni);
+                if length >= 5 {
+                    word_index.entry(word_suffix(word)).or_default().push(ni);
+                }
                 indexed = true;
             }
         }
@@ -355,9 +415,15 @@ pub fn analyze_lines(
     for (index, (line, ..)) in normalized.iter().enumerate() {
         let mut candidates: Vec<usize> = short_names.clone();
         for word in line.split(' ') {
-            if word.chars().count() >= 3 {
+            let length = word.chars().count();
+            if length >= 3 {
                 if let Some(ids) = word_index.get(word_prefix(word)) {
                     candidates.extend_from_slice(ids);
+                }
+                if length >= 5 {
+                    if let Some(ids) = word_index.get(word_suffix(word)) {
+                        candidates.extend_from_slice(ids);
+                    }
                 }
             }
         }
@@ -386,13 +452,23 @@ pub fn analyze_lines(
             *entry = (*index, *score);
         }
     }
-    let matches: Vec<(i64, usize)> = best_by_id.into_iter().map(|(id, (i, _))| (id, i)).collect();
+    // Одна строка списка - одно достижение. У достижений-тёзок из разных
+    // категорий иначе обе отметки пришли бы с одной и той же медали.
+    let mut best_by_line: HashMap<usize, (i64, f64)> = HashMap::new();
+    for (id, (index, score)) in best_by_id {
+        let entry = best_by_line.entry(index).or_insert((id, score));
+        // При равной похожести - стабильный выбор по id.
+        if score > entry.1 || (score == entry.1 && id < entry.0) {
+            *entry = (id, score);
+        }
+    }
+    let matches: Vec<(i64, usize)> = best_by_line
+        .into_iter()
+        .map(|(index, (id, _))| (id, index))
+        .collect();
     let mut matched_ids: Vec<i64> = matches.iter().map(|(id, _)| *id).collect();
     matched_ids.sort_unstable();
     matched_ids.dedup();
-
-    let mut recognized =
-        has_header || !toasts.is_empty() || category_hits >= 2 || matched_ids.len() >= 2;
 
     // Штампы «Выполнено»/«Получить» (обычно справа от строки списка).
     let stamps: Vec<(f64, f64)> = normalized
@@ -400,6 +476,13 @@ pub fn analyze_lines(
         .filter(|(n, ..)| is_completion_stamp(n))
         .map(|(_, x, y, _)| (*x, *y))
         .collect();
+
+    // «Якоря» экрана достижений: шапка, категория, штамп или всплывашка.
+    // Похожие названия строк сами по себе якорем не считаются - иначе звёзды
+    // медали читались бы с чужого экрана, где просто встречаются те же слова.
+    let anchored = has_header || !toasts.is_empty() || category_hits >= 1 || !stamps.is_empty();
+    let mut recognized =
+        has_header || !toasts.is_empty() || category_hits >= 2 || matched_ids.len() >= 2;
 
     let mut completed: Vec<i64> = Vec::new();
     let mut rows: Vec<RowMatch> = Vec::new();
@@ -409,6 +492,9 @@ pub fn analyze_lines(
         recognized = true;
     }
     if recognized {
+        // Пороги расстояний масштабируются вместе с интерфейсом игры:
+        // на 4K строка и штамп втрое дальше, чем на 1080p.
+        let scale = ui_scale(median_line_height(&normalized));
         // Штамп привязывается к ближайшему по вертикали названию, каждый
         // штамп и каждое достижение - не больше одного раза.
         let mut links: Vec<(f64, i64, usize)> = Vec::new();
@@ -416,7 +502,7 @@ pub fn analyze_lines(
             let (_, x, y, _) = &normalized[*index];
             for (si, (sx, sy)) in stamps.iter().enumerate() {
                 let dy = (sy - y).abs();
-                if dy <= 56.0 && *sx > *x + 10.0 {
+                if dy <= 56.0 * scale && *sx > *x + 10.0 * scale {
                     links.push((dy, *id, si));
                 }
             }
@@ -442,7 +528,7 @@ pub fn analyze_lines(
                 completed.push(*id);
             }
             // Всплывашка «Достижение достигнуто» с названием рядом.
-            let by_toast = toasts.iter().any(|ty| (ty - y).abs() <= 140.0);
+            let by_toast = toasts.iter().any(|ty| (ty - y).abs() <= 140.0 * scale);
             if by_toast {
                 completed.push(*id);
             }
@@ -461,6 +547,7 @@ pub fn analyze_lines(
 
     FrameScan {
         recognized,
+        anchored,
         completed,
         matched: matched_ids.len(),
         rows,
@@ -1626,7 +1713,11 @@ fn emit_found(
     let mut frame_toasts: HashSet<i64> = HashSet::new();
     for row in &scan.rows {
         let stars = match image {
-            Some(image) if pitch >= 20.0 => vision::bright_stars(image, row.x, row.y, pitch),
+            // Звёзды читаем только с кадра, где есть якоря экрана достижений:
+            // иначе похожие названия на чужом экране отметят прогресс.
+            Some(image) if scan.anchored && pitch >= 20.0 => {
+                vision::bright_stars(image, row.x, row.y, pitch)
+            }
             _ => 0,
         };
         if row.by_toast {
@@ -1796,6 +1887,15 @@ mod tests {
             x,
             y,
             h: 30.0,
+        }
+    }
+
+    fn line_h(text: &str, x: f64, y: f64, h: f64) -> vision::OcrLine {
+        vision::OcrLine {
+            text: text.to_string(),
+            x,
+            y,
+            h,
         }
     }
 
@@ -2009,6 +2109,108 @@ mod tests {
         assert_eq!(scan.completed, vec![5]);
     }
 
+    /// Одна перепутанная буква в штампе не ломает отметку, а похожее слово
+    /// из описания («Получите...») штампом не считается.
+    #[test]
+    fn cv_fuzzy_stamp() {
+        let names = vec![(4i64, "мелодия прошлого".to_string())];
+        let fuzzy = vec![
+            line("Достижения", 100.0, 30.0),
+            line("Мелодия прошлого", 100.0, 300.0),
+            // Латинская «o» вместо русской.
+            line("Выполненo", 800.0, 315.0),
+        ];
+        assert_eq!(analyze_lines(&fuzzy, &names, &[]).completed, vec![4]);
+
+        let description = vec![
+            line("Достижения", 100.0, 30.0),
+            line("Мелодия прошлого", 100.0, 300.0),
+            line("Получите награду", 800.0, 315.0),
+        ];
+        assert!(analyze_lines(&description, &names, &[]).completed.is_empty());
+    }
+
+    /// Пороги штампов масштабируются вместе с интерфейсом: 4K-строка вдвое
+    /// выше, и штамп в 100 px от неё всё ещё её штамп.
+    #[test]
+    fn cv_stamp_threshold_scales() {
+        let names = vec![(7i64, "мелодия прошлого".to_string())];
+        let frame = |h: f64, stamp_dy: f64| {
+            vec![
+                line_h("Достижения", 100.0, 30.0, h),
+                line_h("Мелодия прошлого", 100.0, 300.0, h),
+                line_h("Выполнено", 800.0, 300.0 + stamp_dy, h),
+            ]
+        };
+        assert_eq!(analyze_lines(&frame(28.0, 50.0), &names, &[]).completed, vec![7]);
+        assert_eq!(analyze_lines(&frame(56.0, 100.0), &names, &[]).completed, vec![7]);
+        // Мелкий текст: 100 px - это уже несколько строк, привязки нет.
+        assert!(analyze_lines(&frame(14.0, 100.0), &names, &[]).completed.is_empty());
+    }
+
+    /// Всплывашка на крупном тексте ловится на большем расстоянии.
+    #[test]
+    fn cv_toast_threshold_scales() {
+        let names = vec![(9i64, "верность до конца".to_string())];
+        let split = vec![
+            line_h("Достижение", 700.0, 40.0, 56.0),
+            line_h("достигнуто", 700.0, 120.0, 56.0),
+            line_h("Верность до конца", 700.0, 220.0, 56.0),
+        ];
+        let scan = analyze_lines(&split, &names, &[]);
+        assert!(scan.recognized);
+        assert_eq!(scan.completed, vec![9]);
+    }
+
+    /// Достижения-тёзки из разных категорий: одна строка отмечает только
+    /// одно достижение, а не оба сразу.
+    #[test]
+    fn cv_duplicate_names_mark_one_row() {
+        let names = vec![(5i64, "на бис".to_string()), (9i64, "на бис".to_string())];
+        let lines = vec![
+            line("Достижения", 100.0, 30.0),
+            line("На бис!", 100.0, 300.0),
+            line("Выполнено", 800.0, 315.0),
+        ];
+        let scan = analyze_lines(&lines, &names, &[]);
+        assert_eq!(scan.rows.len(), 1);
+        assert_eq!(scan.completed, vec![5]);
+    }
+
+    /// OCR испортил начало слова - хвост слова всё равно находит название.
+    #[test]
+    fn cv_suffix_index_matches_broken_prefix() {
+        let names = vec![(3i64, "сокровище".to_string())];
+        let lines = vec![
+            line("Достижения", 100.0, 30.0),
+            line("xокровище", 100.0, 300.0),
+        ];
+        assert_eq!(analyze_lines(&lines, &names, &[]).matched, 1);
+    }
+
+    /// Похожие названия без якорей экрана достижений: кадр распознан, но
+    /// звёзды медали по нему не читаются.
+    #[test]
+    fn cv_stars_need_anchored_frame() {
+        let names = vec![
+            (1i64, "первое достижение".to_string()),
+            (2i64, "второе достижение".to_string()),
+        ];
+        let lines = vec![
+            line("Первое достижение", 300.0, 300.0),
+            line("Второе достижение", 300.0, 425.0),
+        ];
+        let scan = analyze_lines(&lines, &names, &[]);
+        assert!(scan.recognized);
+        assert!(!scan.anchored);
+        let with_header = [
+            line("Достижения", 100.0, 30.0),
+            lines[0].clone(),
+            lines[1].clone(),
+        ];
+        assert!(analyze_lines(&with_header, &names, &[]).anchored);
+    }
+
     /// Подпись кадра: одинаковые кадры не отличаются, контрастная правка - да.
     #[test]
     fn frame_diff_detects_changes() {
@@ -2042,6 +2244,11 @@ mod tests {
         let mut dim = RgbaImage::from_pixel(400, 200, image::Rgba([20, 20, 30, 255]));
         draw(&mut dim, 120, 95, 24, [150, 130, 120, 255]);
         assert_eq!(vision::bright_stars(&dim, 200.0, 100.0, 125.0), 0);
+
+        // Компонента у границы области (рамка медали) звездой не считается.
+        let mut edge = RgbaImage::from_pixel(400, 200, image::Rgba([20, 20, 30, 255]));
+        draw(&mut edge, 75, 62, 24, [250, 250, 250, 255]);
+        assert_eq!(vision::bright_stars(&edge, 200.0, 100.0, 125.0), 0);
     }
 
     /// Переключение этапов и переход к следующему этапу.
